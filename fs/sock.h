@@ -332,6 +332,10 @@ static inline int sock_level_to_real(int fake) {
 
 extern const char *sock_tmp_prefix;
 
+// Whether the host's IPv6 reaches beyond this device. When it doesn't,
+// guest connects and sends to global IPv6 addresses fail with ENETUNREACH.
+void sock_set_ipv6_reaches_out(bool reaches);
+
 struct tcp_info_ {
     uint8_t state;
     uint8_t ca_state;
