@@ -7,12 +7,14 @@ enum ish_fault_result ish_app_native_fault_recover(int sig,
 #ifdef ISH_JIT
     return ish_native_fault_recover(sig,info,context,0);
 #else
-    (void)sig; (void)info; (void)context;
-    return ISH_FAULT_UNHANDLED;
+    // Interpreter builds run only gadgets. A gadget can fault on a stale TLB
+    // entry or a copy-on-write page; replay it through the guest fault path,
+    // as the CLI does, instead of letting the app die.
+    return ish_native_fault_recover(sig,info,context,1);
 #endif
 }
 
-#if defined(ISH_JIT) && defined(__aarch64__)
+#if defined(__aarch64__)
 static struct sigaction previous_segv, previous_bus;
 static pthread_once_t install_once = PTHREAD_ONCE_INIT;
 static int install_error;
@@ -82,7 +84,7 @@ static void install_handler(void) {
 #endif
 
 int ish_app_native_fault_install(void) {
-#if defined(ISH_JIT) && defined(__aarch64__)
+#if defined(__aarch64__)
     int error = pthread_once(&install_once, install_handler);
     if (error || install_error) {
         errno = error ? error : install_error;

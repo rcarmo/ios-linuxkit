@@ -37,8 +37,8 @@
 #include "kernel/native_offload.h"
 #ifdef ISH_AOT_BOOTSTRAP
 #include "asbestos/guest-arm64/jit.h"
-#include "platform/native_fault.h"
 #endif
+#include "platform/native_fault.h"
 #ifdef ISH_FFMPEG_TEST
 extern void native_builtins_init(void);
 #endif
@@ -137,6 +137,11 @@ static int bootError;
     if (![layoutData writeToURL:[documents URLByAppendingPathComponent:@"aot-layout.json"] options:NSDataWritingAtomic error:&layoutError])
         NSLog(@"AOT layout evidence write failed: %@", layoutError);
     NSLog(@"AOT target layout: %s", layout);
+#else
+    // Without it, a gadget fault on a stale TLB entry or a copy-on-write page
+    // kills the app (SIGBUS in a load gadget) instead of reaching the guest.
+    if (ish_app_native_fault_install() != 0)
+        NSLog(@"native fault handler not installed: %s", strerror(errno));
 #endif
     NSURL *root = [Roots.instance rootUrl:Roots.instance.defaultRoot];
 
