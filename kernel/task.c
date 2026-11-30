@@ -74,6 +74,8 @@ struct task *task_create_(struct task *parent) {
         *task = *parent;
     task->pid = pid->id;
     pid->task = task;
+    // Copied from the parent above; a new task was not ended by an exec.
+    task->ended_by_exec = false;
     // Offload state belongs to one execution, never a copied/forked child.
     task->native_pid = 0;
     task->is_native_proxy = false;
