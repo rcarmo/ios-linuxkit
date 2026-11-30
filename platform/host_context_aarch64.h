@@ -6,7 +6,14 @@
 #include <ucontext.h>
 
 #if defined(__linux__) && defined(__aarch64__)
+/* <asm/sigcontext.h> is a kernel uapi header with no include guard, and a
+   compiler that pulls it in transitively (clang 19 via <ucontext.h>) makes a
+   second include a redefinition error. Include it only when its types are
+   still undefined; the macros below are enough to detect that. */
+#if !defined(FPSIMD_MAGIC) && !defined(ESR_MAGIC) && !defined(EXTRA_MAGIC) && \
+    !defined(SVE_MAGIC)
 #include <asm/sigcontext.h>
+#endif
 #endif
 
 #if defined(__aarch64__)
