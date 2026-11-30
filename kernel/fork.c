@@ -22,6 +22,7 @@
 #define CLONE_FS_ 0x00000200
 #define CLONE_FILES_ 0x00000400
 #define CLONE_SIGHAND_ 0x00000800
+#define CLONE_PIDFD_ 0x00001000
 #define CLONE_PTRACE_ 0x00002000
 #define CLONE_VFORK_ 0x00004000
 #define CLONE_PARENT_ 0x00008000
@@ -264,7 +265,13 @@ dword_t sys_clone3(addr_t args_addr, size_t size) {
     if (user_read(args_addr, &args, size))
         return _EFAULT;
 
-    if (args.pidfd != 0 || args.set_tid != 0 || args.set_tid_size != 0 || args.cgroup != 0)
+    // Linux reads pidfd only with CLONE_PIDFD. glibc's pthread_create fills
+    // it on every clone3 call, so refusing any non-zero pidfd broke every
+    // glibc thread with EINVAL.
+    // CLONE_PIDFD itself, and the 64-bit-only flags, are not implemented.
+    if ((args.flags & CLONE_PIDFD_) || (args.flags >> 32) != 0)
+        return _EINVAL;
+    if (args.set_tid != 0 || args.set_tid_size != 0 || args.cgroup != 0)
         return _EINVAL;
     if (args.exit_signal & ~0xffULL)
         return _EINVAL;
