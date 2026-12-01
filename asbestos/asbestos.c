@@ -816,8 +816,9 @@ void asbestos_invalidate_all(struct asbestos *asbestos) {
 }
 
 #ifdef ISH_JIT
-// The JIT's code region is full: invalidate every block holding code in it,
-// in every address space, and free those no thread is running. The rest go
+// The JIT's code region is full: invalidate every block holding code in it
+// or waiting to be hot, in every address space, and free those no thread is
+// running. The rest go
 // with their address space's jetsam; the last one freed lets the JIT reuse
 // the region (jit.c, "recycling"). Call with no asbestos lock held and
 // outside guest code.
@@ -833,7 +834,9 @@ static void asbestos_jit_flush(void) {
                 continue;
             struct fiber_block *block, *tmp;
             list_for_each_entry_safe(blocks, block, tmp, page[0]) {
-                if (!jit_block_holds_code(block))
+                // Blocks waiting to be hot go too: compiled again, they
+                // cost little, and their gadgets go back to the heap.
+                if (!jit_block_holds_code(block) && !jit_block_waits(block))
                     continue;
                 fiber_block_disconnect(asbestos, block);
                 block->is_jetsam = true;
@@ -1026,7 +1029,7 @@ static struct fiber_block *fiber_block_compile(addr_t ip, struct tlb *tlb) {
     TRACE("%d %08x --- compiling:\n", current_pid(), ip);
     gen_start(ip, &state);
 #ifdef ISH_JIT
-    struct jit_units *units = jit_units_begin();
+    struct jit_units *units = jit_units_begin(ip);
 #endif
     while (!state.oom) {
 #ifdef ISH_JIT
@@ -1245,7 +1248,9 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
             // it keep it until the jetsam goes, their caches drop it.
             lock(&asbestos->lock);
             if (!block->is_jetsam) {
+                jit_compile_hot = true;
                 struct fiber_block *fresh = fiber_block_compile(ip, tlb);
+                jit_compile_hot = false;
                 if (fresh != NULL) {
                     fiber_block_disconnect(asbestos, block);
                     block->is_jetsam = true;

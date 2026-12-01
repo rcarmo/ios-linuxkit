@@ -84,6 +84,8 @@ static _Atomic uint64_t st_block_ends, st_block_end_fail, st_links, st_loops;
 static _Atomic uint64_t st_shared, st_aot, st_aot_moved, st_aot_busy, st_aot_fixed;
 static _Atomic uint64_t st_find_ticks;   // jit_ticks() spent in aot_lookup()
 static _Atomic uint64_t st_faults;       // host faults in native accesses, recovered
+static _Atomic uint64_t st_cold, st_hot;  // blocks compiled cold, and translated once hot
+static _Atomic size_t st_region_peak;    // highest region_used
 
 // ---------------------------------------------------------------- code region
 //
@@ -324,8 +326,20 @@ bool ish_jit_prepare(void) {
 #endif
 }
 
-// ISH_JIT_REGION_KB=<n> uses only the first n KB of the region (to test recycling).
+// The region is reserved at REGION_SIZE, but only its first region_limit
+// bytes are used, so that its resident pages stay within what an iOS app may
+// keep (ISH_JIT_REGION_KB=<n>: n KB after the stubs; a tiny one tests the
+// recycling). With only hot blocks translated (ISH_JIT_HOT), 48 MB holds a
+// Dart VM's startup without a flush, and a cold `dart analyze` with two.
+#define REGION_DEFAULT_KB (48u << 10)
 static size_t region_limit = REGION_SIZE;
+
+static void region_note_peak(size_t used) {
+    size_t peak = atomic_load_explicit(&st_region_peak, memory_order_relaxed);
+    while (used > peak && !atomic_compare_exchange_weak_explicit(&st_region_peak, &peak, used,
+                                                                 memory_order_relaxed, memory_order_relaxed))
+        ;
+}
 
 static uint8_t *region_alloc(size_t bytes) {
     // Failed reservations must not consume space (or wrap the cursor). Check
@@ -340,8 +354,10 @@ static uint8_t *region_alloc(size_t bytes) {
             return NULL;
         }
         if (atomic_compare_exchange_weak_explicit(&region_used, &off, off + aligned,
-                                                  memory_order_relaxed, memory_order_relaxed))
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+            region_note_peak(off + aligned);
             return region + off;
+        }
     }
 }
 
@@ -370,8 +386,11 @@ static _Atomic uint64_t st_flushes;
 
 static void fault_pages_clear(void);
 
+static void hot_seen_age(void);
+
 static void region_reset(void) {
     fault_pages_clear();
+    hot_seen_age();
     atomic_store_explicit(&region_used, region_floor, memory_order_relaxed);
     atomic_store_explicit(&region_exhausted, false, memory_order_relaxed);
     region_full = false;
@@ -407,8 +426,69 @@ static uint8_t *block_alloc(struct fiber_block *b, size_t bytes) {
     return dst;
 }
 
-bool jit_block_wants_code(const struct fiber_block *b) {
-    return b->jit_retry && !atomic_load_explicit(&region_full, memory_order_relaxed);
+// ---- hotness
+//
+// Most blocks run a handful of times (startup, one-off paths), and their
+// translations would only take region space and push the hot ones out. So a
+// block is first compiled to gadgets alone, with jit_wait = hot_after. Nothing
+// chains to it and native code doesn't enter it from the block cache, so
+// every entry goes through the run loop, which counts it
+// (jit_block_wants_code()) and, at hot_after, compiles the block again with
+// its translation, replacing it like a retry. A region flush drops waiting
+// blocks too, so their gadgets don't outlive the code that was hot.
+static unsigned hot_after = 32;    // ISH_JIT_HOT=<n>; 0: translate at once
+static __thread bool compile_cold;   // the block being compiled waits to be hot
+__thread bool jit_compile_hot;
+
+bool jit_block_wants_code(struct fiber_block *b) {
+    bool room = !atomic_load_explicit(&region_full, memory_order_relaxed);
+    unsigned wait = __atomic_load_n(&b->jit_wait, __ATOMIC_RELAXED);
+    if (wait > 1) {
+        // racy between threads: a lost count only delays the translation
+        __atomic_store_n(&b->jit_wait, (unsigned short) (wait - 1), __ATOMIC_RELAXED);
+        return false;
+    }
+    if (wait == 1)
+        return room;
+    return b->jit_retry && room;
+}
+
+bool jit_block_waits(const struct fiber_block *b) {
+    return __atomic_load_n(&b->jit_wait, __ATOMIC_RELAXED) != 0;
+}
+
+// Blocks translated during this region epoch and the one before: compiled
+// again (after a flush, or in another process running the same code), they
+// are translated right away rather than earning it again. A bit per hash of
+// the guest address; a collision only translates a block early.
+#define HOT_SEEN_BITS 21
+static _Atomic uint64_t hot_seen[2][(1u << HOT_SEEN_BITS) / 64];
+static _Atomic unsigned hot_seen_cur;
+
+static unsigned hot_seen_bit(addr_t ip) {
+    return (unsigned) ((ip >> 2) ^ (ip >> (2 + HOT_SEEN_BITS))) & ((1u << HOT_SEEN_BITS) - 1);
+}
+
+static bool hot_seen_has(addr_t ip) {
+    unsigned bit = hot_seen_bit(ip);
+    uint64_t mask = 1ull << (bit & 63);
+    return ((atomic_load_explicit(&hot_seen[0][bit / 64], memory_order_relaxed) |
+             atomic_load_explicit(&hot_seen[1][bit / 64], memory_order_relaxed)) & mask) != 0;
+}
+
+static void hot_seen_add(addr_t ip) {
+    unsigned bit = hot_seen_bit(ip);
+    unsigned cur = atomic_load_explicit(&hot_seen_cur, memory_order_relaxed);
+    if (!(atomic_load_explicit(&hot_seen[cur][bit / 64], memory_order_relaxed) & 1ull << (bit & 63)))
+        atomic_fetch_or_explicit(&hot_seen[cur][bit / 64], 1ull << (bit & 63), memory_order_relaxed);
+}
+
+// A new region epoch: what was hot before the last one is forgotten.
+static void hot_seen_age(void) {
+    unsigned old = atomic_load_explicit(&hot_seen_cur, memory_order_relaxed) ^ 1;
+    for (size_t i = 0; i < (1u << HOT_SEEN_BITS) / 64; i++)
+        atomic_store_explicit(&hot_seen[old][i], 0, memory_order_relaxed);
+    atomic_store_explicit(&hot_seen_cur, old, memory_order_relaxed);
 }
 
 bool jit_flush_wanted(void) {
@@ -1687,6 +1767,8 @@ static uintptr_t link_target(struct fiber_block *from, struct fiber_block *to) {
 // the site's literal names its code, since any block that claims the site
 // later would take the branch in every chain made while it was unlinked.
 bool jit_chain_ok(struct fiber_block *from, int i, struct fiber_block *to) {
+    if (jit_block_waits(to))
+        return false;
     if (!pic_on || !from->native_link[i])
         return true;
     uint32_t *site = from->native_link[i];
@@ -2210,9 +2292,16 @@ static void emit_indirect(struct em *e, struct fiber_block *b, const struct jit_
         }
         patch_here(e, slow);
     }
+    unsigned waits = 0;
+    if (hot_after) {
+        // a block waiting to be hot is entered from the run loop, which counts it
+        put(e, 0x79400000u | ((offsetof(struct fiber_block, jit_wait) / 2) << 10) | (9u << 5) | 8);  // ldrh w8, [x9, #jit_wait]
+        waits = e->n; put(e, 0x35000008u);                                       // cbnz w8, miss
+    }
     put(e, 0x91000000u | (FIBER_BLOCK_code << 10) | (9u << 5) | 28);             // add x28, x9, #code
     emit_native_dispatch_ex(e, true);
     patch_here(e, miss1); patch_here(e, miss2); patch_here(e, miss3);
+    if (waits) patch_here(e, waits);
     patch_here(e, miss4);
     if (miss5 != miss4) patch_here(e, miss5);
     set_last_block(e, b);
@@ -3974,7 +4063,7 @@ void jit_report(void) {
             "🛠  JIT(%s): blocks %llu, segments %llu, units %llu, code %llu KB, compile %.1f ms | "
             "block ends %llu (not translated %llu), direct links %llu, loop blocks %llu | "
             "unsupported insns %llu, out of regs %llu | shared %llu, AOT %llu (%u images) | region flushes %llu, "
-            "faults recovered %llu\n",
+            "faults recovered %llu | hot after %u: cold blocks %llu, made hot %llu | region peak %llu KB of %llu KB\n",
             aot_only ? "AOT-only, no runtime emission" :
                 dual_map ? (pic_on ? "dual-map, PIC" : "dual-map") : (pic_on ? "MAP_JIT, PIC" : "MAP_JIT"),
             (unsigned long long) st_blocks, (unsigned long long) st_segments,
@@ -3983,7 +4072,9 @@ void jit_report(void) {
             (unsigned long long) st_links, (unsigned long long) st_loops,
             (unsigned long long) st_unsupported_insns, (unsigned long long) st_fail_regs,
             (unsigned long long) st_shared, (unsigned long long) st_aot, aot_nimages,
-            (unsigned long long) st_flushes, (unsigned long long) st_faults);
+            (unsigned long long) st_flushes, (unsigned long long) st_faults,
+            hot_after, (unsigned long long) st_cold, (unsigned long long) st_hot,
+            (unsigned long long) st_region_peak / 1024, (unsigned long long) region_limit / 1024);
 }
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
@@ -4055,8 +4146,11 @@ static void jit_init(void) {
         if (!pic_on && !(fault_pages = calloc(REGION_SIZE >> FAULT_PAGE_BITS, sizeof(*fault_pages))))
             return;
         const char *limit = getenv("ISH_JIT_REGION_KB");
-        if (limit && atoll(limit) > 0 && (size_t) atoll(limit) * 1024 < REGION_SIZE - region_floor)
-            region_limit = region_floor + (size_t) atoll(limit) * 1024;
+        size_t limit_kb = limit && atoll(limit) > 0 ? (size_t) atoll(limit) : REGION_DEFAULT_KB;
+        if (pic_on)
+            limit_kb = REGION_SIZE / 1024;   // PIC translations are never recycled
+        if (limit_kb * 1024 < REGION_SIZE - region_floor)
+            region_limit = region_floor + limit_kb * 1024;
         jit_exec_ready();
     }
     if (pic_on)
@@ -4066,6 +4160,12 @@ static void jit_init(void) {
     aot_only = pic_on && (!have_region || only_images);
     if (aot_only && !aot_nimages)
         return;
+    // PIC translations are shared and AOT ones cost nothing: no waiting.
+    const char *hot = getenv("ISH_JIT_HOT");
+    if (hot)
+        hot_after = (unsigned) atoi(hot) > 0xffff ? 0xffff : (unsigned) atoi(hot);
+    if (pic_on)
+        hot_after = 0;
     jit_on = true;
 }
 
@@ -4105,10 +4205,15 @@ static struct jit_scratch *get_scratch(void) {
     return scratch;
 }
 
-struct jit_units *jit_units_begin(void) {
+struct jit_units *jit_units_begin(addr_t ip) {
     pthread_once(&init_once, jit_init);
+    compile_cold = false;
     if (!jit_on)
         return NULL;
+    if (hot_after && !jit_compile_hot && !hot_seen_has(ip)) {
+        compile_cold = true;
+        return NULL;
+    }
     struct jit_scratch *s = get_scratch();
     if (!s)
         return NULL;
@@ -4146,11 +4251,22 @@ void jit_block_init(struct fiber_block *b) {
     b->jit_idx = 0;
     b->jit_holds = false;
     b->jit_retry = false;
+    b->jit_wait = 0;
 }
 
 void jit_block(struct fiber_block *b, struct jit_units *U) {
+    if (compile_cold) {
+        b->jit_wait = (unsigned short) hot_after;
+        atomic_fetch_add_explicit(&st_cold, 1, memory_order_relaxed);
+        return;
+    }
     if (!U || U->n > JIT_MAX_UNITS)
         return;
+    if (hot_after) {
+        hot_seen_add(b->addr);
+        if (jit_compile_hot)
+            atomic_fetch_add_explicit(&st_hot, 1, memory_order_relaxed);
+    }
     uint64_t t0 = jit_ticks();
     if (cm_on)
         cm_block(b);

@@ -107,6 +107,7 @@ struct fiber_block {
     unsigned jit_idx;
     bool jit_holds;        // has code in the JIT's region (jit.c, "recycling")
     bool jit_retry;        // compiled while the region was full
+    unsigned short jit_wait;   // run-loop entries left before it's translated (jit.c, "hotness")
 #endif
     unsigned long code[];
 };
