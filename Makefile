@@ -41,6 +41,7 @@ help:
 	@echo "  make test-arm64-runtime-coverage-debug"
 	@echo "                                      Run coverage against debug binary"
 	@echo "  make test-arm64-fcvt-vector        Run focused AdvSIMD FP widen/narrow conversions"
+	@echo "  make test-arm64-compat             Run Linux-compatibility regressions (tests/arm64/compat)"
 	@echo "  make test-arm64-proc-mem-seek      Run /proc/<pid>/mem native seek-semantics regression"
 	@echo "  make test-arm64-proc-exit-race     Run full procfs/exit stress with verified worker shutdown"
 	@echo "  make test-arm64-load64-fault-pc    Run precise-PC load/retry regression gate"
@@ -220,6 +221,14 @@ test-arm64-fcvt-vector: build-arm64-linux $(DEBIAN_ROOTFS_DIR)
 	ROOTFS="$(DEBIAN_ROOTFS_DIR)" \
 	TIMEOUT_S="$(TIMEOUT_S)" \
 	./tests/arm64/fp/run-fcvt-vector.sh
+
+.PHONY: test-arm64-compat
+test-arm64-compat: build-arm64-linux $(DEBIAN_ROOTFS_DIR)
+	CC="$(CC)" \
+	ISH_BIN="$(CURDIR)/$(RELEASE_BUILD_DIR)/ish" \
+	ROOTFS="$(DEBIAN_ROOTFS_DIR)" \
+	TIMEOUT_S="$(TIMEOUT_S)" \
+	./tests/arm64/compat/run.sh
 
 .PHONY: test-arm64-proc-mem-seek
 test-arm64-proc-mem-seek: build-arm64-linux $(DEBIAN_ROOTFS_DIR)
