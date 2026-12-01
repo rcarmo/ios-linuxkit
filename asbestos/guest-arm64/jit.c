@@ -323,15 +323,18 @@ bool ish_jit_prepare(void) {
 #endif
 }
 
+// ISH_JIT_REGION_KB=<n> uses only the first n KB of the region (to test recycling).
+static size_t region_limit = REGION_SIZE;
+
 static uint8_t *region_alloc(size_t bytes) {
     // Failed reservations must not consume space (or wrap the cursor). Check
     // before rounding too: SIZE_MAX would otherwise round down to zero.
-    if (!region || !bytes || bytes > REGION_SIZE)
+    if (!region || !bytes || bytes > region_limit)
         return NULL;
     size_t aligned = (bytes + 15) & ~(size_t) 15;
     size_t off = atomic_load_explicit(&region_used, memory_order_relaxed);
     for (;;) {
-        if (off > REGION_SIZE || aligned > REGION_SIZE - off) {
+        if (off > region_limit || aligned > region_limit - off) {
             atomic_store_explicit(&region_exhausted, true, memory_order_relaxed);
             return NULL;
         }
@@ -339,6 +342,88 @@ static uint8_t *region_alloc(size_t bytes) {
                                                   memory_order_relaxed, memory_order_relaxed))
             return region + off;
     }
+}
+
+// ---- recycling the region
+//
+// A translation is reachable only from the block it was made for (its code
+// stream, its native entry, direct links from other blocks' translations,
+// which fiber_block_disconnect() undoes). So once every block holding code
+// in the region has been freed, no thread can be running any of it, and the
+// region starts over after the shared stubs. When it is full:
+//   1. block_alloc() refuses space and asks for a flush (jit_flush_wanted()),
+//   2. a thread outside guest code invalidates every block holding code in
+//      every address space (asbestos_jit_flush()), which frees them as each
+//      address space's jetsam goes (no thread of it running guest code),
+//   3. the last of them to be freed resets the region (jit_block_free()).
+// Blocks compiled in between keep their gadgets (those the threads run right
+// after the flush among them); jit_block_wants_code() lets the run loop
+// compile them again once the region has room.
+static pthread_mutex_t region_mu = PTHREAD_MUTEX_INITIALIZER;
+static size_t region_floor;      // end of the stubs, which are never recycled
+static unsigned long region_holders;   // blocks holding code (region_mu)
+static _Atomic bool region_full;   // refusing space until the holders are gone
+static _Atomic bool flush_wanted;
+static _Atomic unsigned region_epoch = 1;   // bumped by every reset
+static _Atomic uint64_t st_flushes;
+
+static void region_reset(void) {
+    atomic_store_explicit(&region_used, region_floor, memory_order_relaxed);
+    atomic_store_explicit(&region_exhausted, false, memory_order_relaxed);
+    region_full = false;
+    atomic_fetch_add_explicit(&region_epoch, 1, memory_order_release);
+    atomic_fetch_add_explicit(&st_flushes, 1, memory_order_relaxed);
+}
+
+// Space for a translation of block b. PIC translations are shared through the
+// registry and never recycled.
+static uint8_t *block_alloc(struct fiber_block *b, size_t bytes) {
+    if (pic_on)
+        return region_alloc(bytes);
+    pthread_mutex_lock(&region_mu);
+    uint8_t *dst = NULL;
+    if (!region_full) {
+        dst = region_alloc(bytes);
+        if (!dst && !region_holders) {
+            region_reset();
+            dst = region_alloc(bytes);
+        }
+    }
+    if (dst && !b->jit_holds) {
+        b->jit_holds = true;
+        region_holders++;
+    }
+    if (!dst && !region_full) {
+        region_full = true;
+        atomic_store_explicit(&flush_wanted, true, memory_order_release);
+    }
+    if (!dst)
+        b->jit_retry = true;
+    pthread_mutex_unlock(&region_mu);
+    return dst;
+}
+
+bool jit_block_wants_code(const struct fiber_block *b) {
+    return b->jit_retry && !atomic_load_explicit(&region_full, memory_order_relaxed);
+}
+
+bool jit_flush_wanted(void) {
+    return atomic_load_explicit(&flush_wanted, memory_order_relaxed) &&
+        atomic_exchange_explicit(&flush_wanted, false, memory_order_acquire);
+}
+
+bool jit_block_holds_code(const struct fiber_block *b) {
+    return b->jit_holds;
+}
+
+static void block_release(struct fiber_block *b) {
+    if (!b->jit_holds)
+        return;
+    pthread_mutex_lock(&region_mu);
+    b->jit_holds = false;
+    if (--region_holders == 0 && region_full)
+        region_reset();
+    pthread_mutex_unlock(&region_mu);
 }
 
 // MAP_JIT W^X is per thread and only this thread's fiber runs its native
@@ -1403,7 +1488,7 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
             emit_exit(e, stub_pos[s] == first_pos ? orig_first : b->code[stub_pos[s]]);
         }
     }
-    uint8_t *dst = e->fail ? NULL : region_alloc(e->n * 4);
+    uint8_t *dst = e->fail ? NULL : block_alloc(b, e->n * 4);
     if (!dst)
         return NULL;
     for (unsigned i = 0; i < e->nfix; i++) {
@@ -2445,6 +2530,7 @@ static bool one_mapping(const struct jit_units *U, int mod, uint64_t base) {
 }
 
 void jit_block_free(struct fiber_block *b) {
+    block_release(b);
     struct jit_ctx *ctx = b->jit_ctx;
     if (!ctx || !pic_on)
         return;
@@ -3739,7 +3825,7 @@ void jit_report(void) {
     fprintf(stderr,
             "🛠  JIT(%s): blocks %llu, segments %llu, units %llu, code %llu KB, compile %.1f ms | "
             "block ends %llu (not translated %llu), direct links %llu, loop blocks %llu | "
-            "unsupported insns %llu, out of regs %llu | shared %llu, AOT %llu (%u images)\n",
+            "unsupported insns %llu, out of regs %llu | shared %llu, AOT %llu (%u images) | region flushes %llu\n",
             aot_only ? "AOT-only, no runtime emission" :
                 dual_map ? (pic_on ? "dual-map, PIC" : "dual-map") : (pic_on ? "MAP_JIT, PIC" : "MAP_JIT"),
             (unsigned long long) st_blocks, (unsigned long long) st_segments,
@@ -3747,7 +3833,8 @@ void jit_report(void) {
             (unsigned long long) st_block_ends, (unsigned long long) st_block_end_fail,
             (unsigned long long) st_links, (unsigned long long) st_loops,
             (unsigned long long) st_unsupported_insns, (unsigned long long) st_fail_regs,
-            (unsigned long long) st_shared, (unsigned long long) st_aot, aot_nimages);
+            (unsigned long long) st_shared, (unsigned long long) st_aot, aot_nimages,
+            (unsigned long long) st_flushes);
 }
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
@@ -3815,6 +3902,10 @@ static void jit_init(void) {
         if (pic_on && n_pinned && !env_off("ISH_JIT_STUBS"))
             make_stubs();
 #endif
+        region_floor = atomic_load_explicit(&region_used, memory_order_relaxed);
+        const char *limit = getenv("ISH_JIT_REGION_KB");
+        if (limit && atoll(limit) > 0 && (size_t) atoll(limit) * 1024 < REGION_SIZE - region_floor)
+            region_limit = region_floor + (size_t) atoll(limit) * 1024;
         jit_exec_ready();
     }
     if (pic_on)
@@ -3902,6 +3993,8 @@ void jit_block_init(struct fiber_block *b) {
     b->native_entry = 0;
     b->jit_ctx = NULL;
     b->jit_idx = 0;
+    b->jit_holds = false;
+    b->jit_retry = false;
 }
 
 void jit_block(struct fiber_block *b, struct jit_units *U) {

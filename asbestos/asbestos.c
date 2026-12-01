@@ -692,6 +692,13 @@ static void fiber_block_free(struct asbestos *asbestos, struct fiber_block *bloc
 static void fiber_free_jetsam(struct asbestos *asbestos);
 static void fiber_resize_hash(struct asbestos *asbestos, size_t new_size);
 
+#ifdef ISH_JIT
+// Every address space, for asbestos_jit_flush(). Lock order: all_lock, then
+// an asbestos's jetsam_lock and lock.
+static lock_t all_lock = LOCK_INITIALIZER;
+static struct list all_asbestos = {&all_asbestos, &all_asbestos};
+#endif
+
 struct asbestos *asbestos_new(struct mmu *mmu) {
     struct asbestos *asbestos = calloc(1, sizeof(struct asbestos));
     asbestos->mmu = mmu;
@@ -703,10 +710,20 @@ struct asbestos *asbestos_new(struct mmu *mmu) {
     atomic_init(&asbestos->invalidate_gen, 0);
     atomic_init(&asbestos->jit_active_threads, 0);
     atomic_init(&asbestos->jetsam_gen, 0);
+#ifdef ISH_JIT
+    lock(&all_lock);
+    list_add(&all_asbestos, &asbestos->all);
+    unlock(&all_lock);
+#endif
     return asbestos;
 }
 
 void asbestos_free(struct asbestos *asbestos) {
+#ifdef ISH_JIT
+    lock(&all_lock);
+    list_remove(&asbestos->all);
+    unlock(&all_lock);
+#endif
     for (size_t i = 0; i < asbestos->hash_size; i++) {
         struct fiber_block *block, *tmp;
         if (list_null(&asbestos->hash[i]))
@@ -797,6 +814,46 @@ void asbestos_invalidate_all(struct asbestos *asbestos) {
         atomic_fetch_add_explicit(&asbestos->invalidate_gen, 1, memory_order_release);
     unlock(&asbestos->lock);
 }
+
+#ifdef ISH_JIT
+// The JIT's code region is full: invalidate every block holding code in it,
+// in every address space, and free those no thread is running. The rest go
+// with their address space's jetsam; the last one freed lets the JIT reuse
+// the region (jit.c, "recycling"). Call with no asbestos lock held and
+// outside guest code.
+static void asbestos_jit_flush(void) {
+    lock(&all_lock);
+    struct asbestos *asbestos;
+    list_for_each_entry(&all_asbestos, asbestos, all) {
+        lock(&asbestos->lock);
+        bool did_invalidate = false;
+        for (size_t bucket = 0; bucket < FIBER_PAGE_HASH_SIZE; bucket++) {
+            struct list *blocks = &asbestos->page_hash[bucket].blocks[0];
+            if (list_null(blocks))
+                continue;
+            struct fiber_block *block, *tmp;
+            list_for_each_entry_safe(blocks, block, tmp, page[0]) {
+                if (!jit_block_holds_code(block))
+                    continue;
+                fiber_block_disconnect(asbestos, block);
+                block->is_jetsam = true;
+                list_add(&asbestos->jetsam, &block->jetsam);
+                did_invalidate = true;
+            }
+        }
+        if (did_invalidate)
+            atomic_fetch_add_explicit(&asbestos->invalidate_gen, 1, memory_order_release);
+        unlock(&asbestos->lock);
+        if (did_invalidate && write_wrtrylock(&asbestos->jetsam_lock)) {
+            lock(&asbestos->lock);
+            fiber_free_jetsam(asbestos);
+            unlock(&asbestos->lock);
+            write_wrunlock(&asbestos->jetsam_lock);
+        }
+    }
+    unlock(&all_lock);
+}
+#endif
 
 static struct fiber_block *fiber_lookup(struct asbestos *asbestos, addr_t addr);
 #if defined(GUEST_ARM64) && !defined(DISABLE_BLOCK_CHAINING)
@@ -1182,6 +1239,30 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         } else {
             ARM64_BLOCK_STAT_INC(arm64_block_stats_cache_hits);
         }
+#ifdef ISH_JIT
+        if (jit_block_wants_code(block)) {
+            // Replace it like an invalidation would: threads still running
+            // it keep it until the jetsam goes, their caches drop it.
+            lock(&asbestos->lock);
+            if (!block->is_jetsam) {
+                struct fiber_block *fresh = fiber_block_compile(ip, tlb);
+                if (fresh != NULL) {
+                    fiber_block_disconnect(asbestos, block);
+                    block->is_jetsam = true;
+                    list_add(&asbestos->jetsam, &block->jetsam);
+                    atomic_fetch_add_explicit(&asbestos->invalidate_gen, 1, memory_order_release);
+                    fiber_insert(asbestos, fresh);
+                    memset(cache, 0, sizeof(tlb->block_cache));
+                    tlb->block_cache_gen = asbestos_invalidate_gen_load(asbestos);
+                    memset(frame->ret_cache, 0, sizeof(frame->ret_cache));
+                    frame->last_block = NULL;
+                    cache[cache_index] = fresh;
+                    block = fresh;
+                }
+            }
+            unlock(&asbestos->lock);
+        }
+#endif
         struct fiber_block *last_block = frame->last_block;
         if (last_block != NULL &&
                 !last_block->is_jetsam && !block->is_jetsam &&
@@ -1409,6 +1490,10 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     } else {
         unlock(&asbestos->lock);
     }
+#ifdef ISH_JIT
+    if (jit_flush_wanted())
+        asbestos_jit_flush();
+#endif
 
     return interrupt;
 }

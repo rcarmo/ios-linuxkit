@@ -62,6 +62,7 @@ struct asbestos {
     wrlock_t jetsam_lock;
 #ifdef ISH_JIT
     void *jit_ctxs;
+    struct list all;       // in the list of every address space (asbestos_jit_flush)
 #endif
 };
 
@@ -104,6 +105,8 @@ struct fiber_block {
     uintptr_t native_entry;
     void *jit_ctx;
     unsigned jit_idx;
+    bool jit_holds;        // has code in the JIT's region (jit.c, "recycling")
+    bool jit_retry;        // compiled while the region was full
 #endif
     unsigned long code[];
 };

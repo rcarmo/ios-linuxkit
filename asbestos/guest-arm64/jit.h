@@ -21,7 +21,8 @@
 // its JIT layout). Tuning / diagnostics: ISH_JIT_PIN=0, ISH_JIT_LINK=0,
 // ISH_JIT_LOOP=0, ISH_JIT_SIMD=0, ISH_JIT_STATS=1, ISH_JIT_DUMP=<file>,
 // ISH_JIT_MAP=<file> (native code -> guest module and file offset),
-// ISH_JIT_STUBS=0 (diagnostic inline PIC block-end slow paths).
+// ISH_JIT_STUBS=0 (diagnostic inline PIC block-end slow paths),
+// ISH_JIT_REGION_KB=<n> (a smaller code region, to exercise its recycling).
 //
 // ISH_JIT_PIC=1 emits position-independent code (jit.c, "PIC"): nothing in it
 // depends on where the guest module or its blocks live, and a registry reuses
@@ -81,6 +82,14 @@ void jit_block_free(struct fiber_block *block);
 struct asbestos;
 // The address space is going away: release its module contexts.
 void jit_asbestos_free(struct asbestos *asbestos);
+
+// The code region is full: true once, for the thread that should invalidate
+// every block holding code (asbestos_jit_flush()) so that it can be reused.
+bool jit_flush_wanted(void);
+bool jit_block_holds_code(const struct fiber_block *block);
+// The block was compiled while the region was full, which has room again:
+// compile it again to translate it.
+bool jit_block_wants_code(const struct fiber_block *block);
 
 // Block chaining (asbestos lock held): patch / restore the direct branch in
 // `from`'s native exit for jump_ip[i]. No-ops for blocks without one.
