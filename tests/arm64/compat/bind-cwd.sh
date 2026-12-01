@@ -1,9 +1,9 @@
 #!/bin/sh
 # A folder bind-mounted at two guest paths must answer getcwd by the one the
 # process entered through, as each bind mount on Linux is its own mount point.
-# Lumide mounts the iPad's projects folder at its /var/mobile/... path and at
-# its /private/var/mobile/... path (iOS's /var links to /private/var), and both
-# resolve to one host folder. getpath mapped that folder back through the
+# An app may mount the iPad's projects folder at its /var/mobile/... path and
+# at its /private/var/mobile/... path (iOS's /var links to /private/var), and
+# both resolve to one host folder. getpath mapped that folder back through the
 # first mount that matched, so after `cd /private/var/...` getcwd answered
 # /var/..., and tools comparing the two (the Flutter tool, Dart's package
 # resolution) saw a different directory from the one they had entered.
@@ -40,5 +40,5 @@ for order in var-first private-first; do
     done
 done
 
-[ $fail = 0 ] && echo "BIND_CWD_PASS" || echo "BIND_CWD_FAIL"
+[ $fail = 0 ] && echo PASS || echo FAIL
 exit $fail
