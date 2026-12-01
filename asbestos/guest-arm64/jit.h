@@ -96,6 +96,12 @@ bool jit_chain_ok(struct fiber_block *from, int i, struct fiber_block *to);
 // relation so that `to` leaving the cache unlinks it (jit_unlink()).
 bool jit_chain_refused(struct fiber_block *from, int i, struct fiber_block *to);
 
+// Maps the code region now, once, and answers whether the JIT can run. On
+// an iOS device that needs a debugger to have attached (StikDebug; with TXM
+// its universal.js script, still attached and waiting), so an app calls it at
+// launch, before Linux boots; later calls answer the same. ISH_JIT=0: false.
+bool ish_jit_prepare(void);
+
 // Leave the thread's JIT write mode (if a compile or link entered it) before
 // running guest code.
 void jit_exec_ready(void);

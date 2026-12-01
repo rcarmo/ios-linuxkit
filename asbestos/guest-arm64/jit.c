@@ -158,7 +158,170 @@ static bool map_jit(void) {
     return false;
 #endif
 }
+
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+// ---------------------------------------------------------------- iOS devices
+//
+// An iOS app gets executable memory only while it counts as debugged
+// (CS_DEBUGGED, set once a debugger such as StikDebug attaches, and kept
+// after it detaches). Without TXM that is all the dual mapping needs. With
+// TXM (iOS 26 on A15/M2 and later, every device on iOS 27) the debugger must
+// make the executable pages itself: StikDebug's universal.js script answers
+// `brk #0xf00d` with x16 = 1 (x0 = 0 to let it choose, x1 = size; the
+// region comes back in x0), and x16 = 0 lets it detach. A brk with no script
+// listening kills the process, so it's only made while one is attached.
+
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+#define CS_OPS_STATUS 0
+#define CS_DEBUGGED 0x10000000
+int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+
+static bool ios_traced(void) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    struct kinfo_proc info;
+    size_t size = sizeof(info);
+    memset(&info, 0, sizeof(info));
+    if (sysctl(mib, 4, &info, &size, NULL, 0) != 0)
+        return false;
+    return (info.kp_proc.p_flag & P_TRACED) != 0;
+}
+
+static bool ios_cs_debugged(void) {
+    uint32_t flags = 0;
+    if (csops(getpid(), CS_OPS_STATUS, &flags, sizeof(flags)) != 0)
+        return false;
+    return (flags & CS_DEBUGGED) != 0;
+}
+
+// StikDebug's rule (ProcessInfo.hasTXM): iOS 27 everywhere but iPad8,11/12;
+// iOS 26 from iPhone14,2 and iPad14,5, where "14,10" reads as 14.10.
+static bool ios_has_txm(void) {
+    char os[32] = "", machine[64] = "";
+    size_t len = sizeof(os);
+    if (sysctlbyname("kern.osproductversion", os, &len, NULL, 0) != 0)
+        return false;
+    len = sizeof(machine);
+    if (sysctlbyname("hw.machine", machine, &len, NULL, 0) != 0)
+        return false;
+    int major = atoi(os);
+    if (major >= 27)
+        return strcmp(machine, "iPad8,11") != 0 && strcmp(machine, "iPad8,12") != 0;
+    if (major < 26)
+        return false;
+    bool ipad = strncmp(machine, "iPad", 4) == 0;
+    bool iphone = strncmp(machine, "iPhone", 6) == 0;
+    if (!ipad && !iphone)
+        return false;
+    int generation = 0, model = 0;
+    if (sscanf(machine + (ipad ? 4 : 6), "%d,%d", &generation, &model) != 2)
+        return false;
+    double scale = 1;
+    for (int m = model; m > 0; m /= 10)
+        scale *= 10;
+    return generation + model / scale >= (ipad ? 14.5 : 14.2);
+}
+
+__attribute__((naked, noinline)) static void *txm_prepare_region(void *address, size_t size) {
+    __asm__("mov x16, #1\n brk #0xf00d\n ret");
+}
+
+__attribute__((naked, noinline)) static void txm_detach(void) {
+    __asm__("mov x16, #0\n brk #0xf00d\n ret");
+}
+
+// The script stays attached until the detach, so it detaches whatever failed.
+static bool map_txm(void) {
+    void *rx = txm_prepare_region(NULL, REGION_SIZE);
+    bool got = rx != NULL && ((uintptr_t) rx & 0x3fff) == 0 && (uintptr_t) rx < (1ull << 36);
+    vm_address_t rw = 0;
+    vm_prot_t cur, max;
+    if (got)
+        got = vm_remap(mach_task_self(), &rw, REGION_SIZE, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                       (vm_address_t) rx, false, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS &&
+              mprotect((void *) rw, REGION_SIZE, PROT_READ | PROT_WRITE) == 0;
+    txm_detach();
+    if (!got)
+        return false;
+    region = rx;
+    rw_delta = (intptr_t) rw - (intptr_t) rx;
+    dual_map = true;
+    return true;
+}
+
+static sigjmp_buf probe_env;
+
+static void probe_fault(int sig) {
+    (void) sig;
+    siglongjmp(probe_env, 1);
+}
+
+// The flags can say yes while the region still doesn't run code (mprotect
+// succeeds and the first jump faults), so one `ret` runs there first. Only
+// called before Linux boots: it borrows the fault handlers for that call.
+static bool region_runs_code(void) {
+    uint32_t *rw = (uint32_t *) (region + rw_delta);
+    *rw = 0xd65f03c0;
+    sys_icache_invalidate(rw, 4);
+    sys_icache_invalidate(region, 4);
+
+    struct sigaction probe = {.sa_handler = probe_fault, .sa_flags = SA_NODEFER};
+    struct sigaction old_bus, old_segv;
+    sigemptyset(&probe.sa_mask);
+    sigaction(SIGBUS, &probe, &old_bus);
+    sigaction(SIGSEGV, &probe, &old_segv);
+    bool ran = false;
+    if (sigsetjmp(probe_env, 1) == 0) {
+        // A raw call: the region's code is unsigned.
+        __asm__ volatile("blr %0" : : "r"(region) : "x30", "memory");
+        ran = true;
+    }
+    sigaction(SIGBUS, &old_bus, NULL);
+    sigaction(SIGSEGV, &old_segv, NULL);
+    return ran;
+}
+
+static bool map_ios(void) {
+    bool mapped;
+    if (ios_has_txm())
+        mapped = ios_traced() && ios_cs_debugged() && map_txm();
+    else
+        mapped = ios_cs_debugged() && map_dual();
+    if (mapped && !region_runs_code()) {
+        fprintf(stderr, "JIT: the code region doesn't run code, running gadgets only\n");
+        region = NULL;
+        return false;
+    }
+    return mapped;
+}
 #endif
+
+static pthread_once_t region_once = PTHREAD_ONCE_INIT;
+static bool region_mapped;
+
+static void map_region(void) {
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    region_mapped = map_ios();
+#else
+    bool dual = !TARGET_OS_OSX || getenv("ISH_JIT_DUALMAP") != NULL;
+    region_mapped = dual ? map_dual() : map_jit();
+#endif
+}
+#endif
+
+bool ish_jit_prepare(void) {
+#ifdef ISH_JIT_NO_EMIT
+    return false;
+#else
+    if (env_off("ISH_JIT"))
+        return false;
+    pthread_once(&region_once, map_region);
+    return region_mapped;
+#endif
+}
 
 static uint8_t *region_alloc(size_t bytes) {
     // Failed reservations must not consume space (or wrap the cursor). Check
@@ -3600,7 +3763,7 @@ static void jit_init(void) {
     bool dual = !TARGET_OS_OSX || getenv("ISH_JIT_DUALMAP") != NULL;
 #ifndef ISH_JIT_NO_EMIT
     if (!only_images)
-        have_region = dual ? map_dual() : map_jit();
+        have_region = ish_jit_prepare();
 #endif
     bool have_images = aot_nregistered > 0;
     if (!have_region && !have_images) {
