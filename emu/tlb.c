@@ -177,7 +177,8 @@ __no_instrument void *tlb_handle_miss(struct tlb *tlb, addr_t addr, int type) {
         return NULL;
     }
 
-    tlb->dirty_page = TLB_PAGE(addr);
+    if (type == MEM_WRITE)
+        tlb->dirty_page = TLB_PAGE(addr);
     if (!cacheable)
         return ptr + PGOFFSET(addr);
 
