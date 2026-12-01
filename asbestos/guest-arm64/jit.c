@@ -83,6 +83,7 @@ static _Atomic uint64_t st_unsupported_insns, st_fail_regs;
 static _Atomic uint64_t st_block_ends, st_block_end_fail, st_links, st_loops;
 static _Atomic uint64_t st_shared, st_aot, st_aot_moved, st_aot_busy, st_aot_fixed;
 static _Atomic uint64_t st_find_ticks;   // jit_ticks() spent in aot_lookup()
+static _Atomic uint64_t st_faults;       // host faults in native accesses, recovered
 
 // ---------------------------------------------------------------- code region
 //
@@ -367,7 +368,10 @@ static _Atomic bool flush_wanted;
 static _Atomic unsigned region_epoch = 1;   // bumped by every reset
 static _Atomic uint64_t st_flushes;
 
+static void fault_pages_clear(void);
+
 static void region_reset(void) {
+    fault_pages_clear();
     atomic_store_explicit(&region_used, region_floor, memory_order_relaxed);
     atomic_store_explicit(&region_exhausted, false, memory_order_relaxed);
     region_full = false;
@@ -581,6 +585,9 @@ struct em {
     uint8_t npromo;
     int8_t promo_g[8], donor_g[8], promo_h[8];
     int loop_head, body_end;
+    // Non-PIC: the segment's guest accesses, for jit_crash_recover().
+    struct { unsigned at; bool write; uint64_t pc; } site[512];
+    unsigned nsite;
 };
 
 static void put(struct em *e, uint32_t x) {
@@ -992,11 +999,106 @@ static void tlb_lookup(struct em *e, unsigned bytes, bool write, unsigned spos) 
     put(e, 0x8B000000u | (T_A << 16) | (T_E << 5) | T_A);      // add x9, x11, x9
 }
 
+// ---- fault table
+//
+// Where the guest accesses of non-PIC translations are, so that their code
+// needs no checkpoint (emit_guest_access()). A segment's record is filed
+// under the region page its code starts in; segments are at most 32 KB, so a
+// lookup walks back over the pages before the faulting one. Records are
+// immutable once published and live until the region is reset: a fault comes
+// from code that is running, so its record can't be going away.
+#define FAULT_PAGE_BITS 12
+#define FAULT_SEG_PAGES (sizeof(((struct em *) 0)->buf) >> FAULT_PAGE_BITS)
+struct fault_site {
+    uint32_t at;             // instruction index in the segment
+    bool write, promoted;    // promoted: in a loop body, registers as in pin[]
+    uint64_t pc;             // guest address of the instruction
+};
+struct fault_seg {
+    struct fault_seg *next;  // the page's previous record
+    uintptr_t start, end;    // the segment's code
+    int8_t pin[33];          // guest -> host register at promoted sites
+    unsigned nsites;
+    struct fault_site site[];
+};
+static struct fault_seg *_Atomic *fault_pages;   // per region page, newest first
+static pthread_mutex_t fault_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static bool fault_seg_add(const struct em *e, uint8_t *code) {
+    if (!fault_pages)
+        return false;
+    struct fault_seg *seg = malloc(sizeof(*seg) + e->nsite * sizeof(seg->site[0]));
+    if (!seg)
+        return false;
+    seg->start = (uintptr_t) code;
+    seg->end = (uintptr_t) code + 4 * e->n;
+    memcpy(seg->pin, e->pin, sizeof(seg->pin));
+    seg->nsites = e->nsite;
+    for (unsigned i = 0; i < e->nsite; i++) {
+        seg->site[i].at = e->site[i].at;
+        seg->site[i].write = e->site[i].write;
+        seg->site[i].promoted = e->loop && (int) e->site[i].at >= e->loop_head &&
+            (e->body_end < 0 || (int) e->site[i].at < e->body_end);
+        seg->site[i].pc = e->site[i].pc;
+    }
+    size_t page = (seg->start - (uintptr_t) region) >> FAULT_PAGE_BITS;
+    pthread_mutex_lock(&fault_mu);
+    seg->next = atomic_load_explicit(&fault_pages[page], memory_order_relaxed);
+    atomic_store_explicit(&fault_pages[page], seg, memory_order_release);
+    pthread_mutex_unlock(&fault_mu);
+    return true;
+}
+
+static const struct fault_site *fault_site_find(uintptr_t pc, const struct fault_seg **seg_out) {
+    if (!fault_pages || pc < (uintptr_t) region || pc >= (uintptr_t) region + REGION_SIZE)
+        return NULL;
+    size_t page = (pc - (uintptr_t) region) >> FAULT_PAGE_BITS;
+    for (size_t back = 0; back <= FAULT_SEG_PAGES && back <= page; back++) {
+        const struct fault_seg *seg = atomic_load_explicit(&fault_pages[page - back], memory_order_acquire);
+        for (; seg; seg = seg->next) {
+            if (pc < seg->start || pc >= seg->end)
+                continue;
+            for (unsigned i = 0; i < seg->nsites; i++) {
+                if (seg->start + 4 * (uintptr_t) seg->site[i].at == pc) {
+                    *seg_out = seg;
+                    return &seg->site[i];
+                }
+            }
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+// The region is being reset (region_mu held, no block holds code).
+static void fault_pages_clear(void) {
+    if (!fault_pages)
+        return;
+    pthread_mutex_lock(&fault_mu);
+    for (size_t page = 0; page < REGION_SIZE >> FAULT_PAGE_BITS; page++) {
+        struct fault_seg *seg = atomic_load_explicit(&fault_pages[page], memory_order_relaxed);
+        atomic_store_explicit(&fault_pages[page], NULL, memory_order_relaxed);
+        while (seg) {
+            struct fault_seg *next = seg->next;
+            free(seg);
+            seg = next;
+        }
+    }
+    pthread_mutex_unlock(&fault_mu);
+}
+
 // Emit exactly one faultable host access. All guest state is canonical in the
-// frame BEFORE the instruction: write-through lazy/vector values already are;
-// pinned/promoted values are saved here without replacing live host registers.
-// Only this host instruction's PC is recoverable. ADR survives recording and
-// relocation unchanged, so the same protocol works in read-only AOT images.
+// frame BEFORE the instruction except the pinned/promoted registers: write-
+// through lazy/vector values already are. Only this host instruction's PC is
+// recoverable.
+// - Non-PIC code emits the access alone and records it in the fault table:
+//   jit_crash_recover() finds its guest PC there and takes the pinned and
+//   promoted values from the host registers the fault left.
+// - PIC code is shared and can be recorded for AOT images, so it carries the
+//   checkpoint itself: pinned/promoted values are saved here without
+//   replacing live host registers, then the access's guest PC, address and
+//   host PC. ADR survives recording and relocation unchanged, so the same
+//   protocol works in read-only AOT images.
 // x1 is the frame's CPU base; ADD-immediate and STR-immediate encodings below
 // require these layout properties. A layout change must fail at build time.
 _Static_assert(offsetof(struct fiber_frame, cpu) == 0, "native checkpoint base");
@@ -1028,6 +1130,19 @@ static void emit_pinned_snapshot(struct em *e) {
 }
 
 static void emit_guest_access(struct em *e, uint32_t insn, bool write) {
+    if (!pic_on) {
+        // The fault table says where this access is (fault_seg_add()).
+        if (e->nsite == sizeof(e->site) / sizeof(e->site[0])) {
+            e->fail = true;
+            return;
+        }
+        e->site[e->nsite].at = e->n;
+        e->site[e->nsite].write = write;
+        e->site[e->nsite].pc = e->fault_pc;
+        e->nsite++;
+        put(e, insn);
+        return;
+    }
     emit_pinned_snapshot(e);
     if (n_pinned)
         put(e, 0xB9000000u | ((CPU_cycle / 4) << 10) | (1u << 5) | H_CYC);
@@ -1516,6 +1631,8 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
         }
         e->buf[e->fix[i].at] = enc;
     }
+    if (!pic_on && e->nsite && !fault_seg_add(e, dst))
+        return NULL;   // its space stays unused until the region is recycled
     install_code(dst, e->buf, e->n);
     if (e->loop) {
         b->native_loop = (uint32_t *) (dst + 4 * e->loop_head);
@@ -2201,6 +2318,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     e->fail = false;
     e->hflags = false;
     e->body_end = -1;
+    e->nsite = 0;
     unsigned covered = 0, real = 0;   // real: units that emitted code
     bool ended = false;
     e->b = b;
@@ -2224,7 +2342,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     while (ui < U->n) {
         const struct jit_unit *u = &U->u[ui];
         if (u->last) {
-            unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
+            unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, nsite0 = e->nsite;
             uint8_t npool0 = e->npool, victim0 = e->victim;
             bool hf0 = e->hflags;
             int8_t host0[33], owner0[32];
@@ -2239,6 +2357,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
             } else {
                 e->link_at[0] = e->link_at[1] = -1;   // only the block end sets them
                 e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
+                e->nsite = nsite0;
                 e->victim = victim0;
                 memcpy(e->host, host0, sizeof(host0));
                 memcpy(e->owner, owner0, sizeof(owner0));
@@ -2248,7 +2367,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         if (!u->follow && (u->n == 0 || u->start == u->end))
             break;
         // snapshot for rollback
-        unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
+        unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, nsite0 = e->nsite;
         uint8_t npool0 = e->npool, victim0 = e->victim;
         bool hf0 = e->hflags;
         int8_t host0[33], owner0[32];
@@ -2267,6 +2386,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         }
         if (!ok) {
             e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
+            e->nsite = nsite0;
             e->victim = victim0;
             memcpy(e->host, host0, sizeof(host0));
             memcpy(e->owner, owner0, sizeof(owner0));
@@ -3237,11 +3357,38 @@ static void jit_translate(struct fiber_block *b, const struct jit_units *U, stru
 
 // Exact emitted-access recovery. The frame is supplied by dispatch, not by a
 // host helper's possibly clobbered x1. No locks, allocation, symbol lookup or
-// register-promotion inference is permitted in this signal path.
+// register-promotion inference is permitted in this signal path: non-PIC
+// sites come from the fault table, with the register map they were emitted
+// with, PIC sites from the checkpoint they stored.
 int jit_crash_recover(void *ucontext) {
     ucontext_t *uc = ucontext;
     uintptr_t pc = host_ctx_aarch64_pc(uc);
     struct fiber_frame *frame = jit_active_frame;
+    const struct fault_seg *seg = NULL;
+    const struct fault_site *site = frame && !pic_on ? fault_site_find(pc, &seg) : NULL;
+    if (site) {
+        if (host_ctx_aarch64_reg(uc, 1) != (uintptr_t) &frame->cpu)
+            return -1;
+        for (int g = 0; g <= G_SP; g++) {
+            int h = site->promoted ? seg->pin[g] : pin_of[g];
+            if (h < 0)
+                continue;
+            uint64_t v = host_ctx_aarch64_reg(uc, (unsigned) h);
+            if (g == G_SP)
+                frame->cpu.sp = v;
+            else
+                frame->cpu.regs[g] = v;
+        }
+        if (n_pinned)
+            memcpy(&frame->cpu.cycle, &(uint32_t) {(uint32_t) host_ctx_aarch64_reg(uc, H_CYC)}, 4);
+        frame->cpu.pc = site->pc;
+        frame->cpu.segfault_addr = (host_ctx_aarch64_reg(uc, T_A) - host_ctx_aarch64_reg(uc, T_E)) & 0xffffffffffffULL;
+        frame->cpu.segfault_was_write = site->write;
+        frame->jit_saved_pc = site->pc;
+        frame->native_fault_host_pc = 0;
+        atomic_fetch_add_explicit(&st_faults, 1, memory_order_relaxed);
+        return 1;
+    }
     if (frame && frame->native_fault_host_pc && frame->native_fault_host_pc == pc) {
         if (host_ctx_aarch64_reg(uc, 1) != (uintptr_t) &frame->cpu)
             return -1;
@@ -3250,6 +3397,7 @@ int jit_crash_recover(void *ucontext) {
         frame->cpu.segfault_was_write = frame->native_fault_write != 0;
         frame->jit_saved_pc = frame->native_fault_guest_pc;
         frame->native_fault_host_pc = 0;
+        atomic_fetch_add_explicit(&st_faults, 1, memory_order_relaxed);
         return 1;
     }
     // Never send an unrecognised native prologue/helper/exit through the old
@@ -3825,7 +3973,8 @@ void jit_report(void) {
     fprintf(stderr,
             "🛠  JIT(%s): blocks %llu, segments %llu, units %llu, code %llu KB, compile %.1f ms | "
             "block ends %llu (not translated %llu), direct links %llu, loop blocks %llu | "
-            "unsupported insns %llu, out of regs %llu | shared %llu, AOT %llu (%u images) | region flushes %llu\n",
+            "unsupported insns %llu, out of regs %llu | shared %llu, AOT %llu (%u images) | region flushes %llu, "
+            "faults recovered %llu\n",
             aot_only ? "AOT-only, no runtime emission" :
                 dual_map ? (pic_on ? "dual-map, PIC" : "dual-map") : (pic_on ? "MAP_JIT, PIC" : "MAP_JIT"),
             (unsigned long long) st_blocks, (unsigned long long) st_segments,
@@ -3834,7 +3983,7 @@ void jit_report(void) {
             (unsigned long long) st_links, (unsigned long long) st_loops,
             (unsigned long long) st_unsupported_insns, (unsigned long long) st_fail_regs,
             (unsigned long long) st_shared, (unsigned long long) st_aot, aot_nimages,
-            (unsigned long long) st_flushes);
+            (unsigned long long) st_flushes, (unsigned long long) st_faults);
 }
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
@@ -3903,6 +4052,8 @@ static void jit_init(void) {
             make_stubs();
 #endif
         region_floor = atomic_load_explicit(&region_used, memory_order_relaxed);
+        if (!pic_on && !(fault_pages = calloc(REGION_SIZE >> FAULT_PAGE_BITS, sizeof(*fault_pages))))
+            return;
         const char *limit = getenv("ISH_JIT_REGION_KB");
         if (limit && atoll(limit) > 0 && (size_t) atoll(limit) * 1024 < REGION_SIZE - region_floor)
             region_limit = region_floor + (size_t) atoll(limit) * 1024;
