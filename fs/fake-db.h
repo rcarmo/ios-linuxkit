@@ -60,4 +60,9 @@ void path_link(struct fakefs_db *fs, const char *src, const char *dst);
 inode_t path_unlink(struct fakefs_db *fs, const char *path);
 void path_rename(struct fakefs_db *fs, const char *src, const char *dst);
 
+// The host link of a bind mount, relative to the root fd, removed at the next
+// mount (see remove_bind_links).
+void bind_link_record(struct fakefs_db *fs, const char *link);
+void bind_link_forget(struct fakefs_db *fs, const char *link);
+
 #endif
