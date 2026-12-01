@@ -107,8 +107,15 @@ struct mount *g_fakefs_mount = NULL;
  *   -> "/var/minis/attachments/file.mp4"
  * Returns true and writes to out_path if a match was found. */
 bool fakefs_bind_mount_resolve_path(const char *resolved, char *out_path, size_t out_size) {
-    for (int i = 0; i < FAKEFS_MAX_BIND_MOUNTS; i++) {
-        if (!g_bind_mounts[i].active)
+    return fakefs_bind_mount_resolve_path_via(-1, resolved, out_path, out_size);
+}
+
+bool fakefs_bind_mount_resolve_path_via(int slot, const char *resolved,
+                                        char *out_path, size_t out_size) {
+    /* The fd's own mount first (pass -1), then every mount in order. */
+    for (int pass = -1; pass < FAKEFS_MAX_BIND_MOUNTS; pass++) {
+        int i = pass < 0 ? slot : pass;
+        if (i < 0 || i >= FAKEFS_MAX_BIND_MOUNTS || !g_bind_mounts[i].active)
             continue;
         int hlen = g_bind_mounts[i].host_path_len;
         /* Try matching as-is first */
@@ -142,7 +149,9 @@ bool fakefs_bind_mount_resolve_path(const char *resolved, char *out_path, size_t
 /* Public wrapper for native offload handlers. See fake.h. */
 bool fakefs_bind_mount_translate_path(const char *path, char *out_path, size_t out_size);
 
-static bool bind_mount_translate_path(const char *path, char *out_path, size_t out_size) {
+static bool bind_mount_translate_path_slot(const char *path, char *out_path,
+                                           size_t out_size, int *out_slot) {
+    if (out_slot != NULL) *out_slot = -1;
     /* Normalize: if path lacks leading /, prepend it for comparison.
      * Bind mount table always stores paths with leading /. */
     char normalized[MAX_PATH];
@@ -159,10 +168,15 @@ static bool bind_mount_translate_path(const char *path, char *out_path, size_t o
             (cmp_path[len] == '/' || cmp_path[len] == '\0')) {
             snprintf(out_path, out_size, "%s%s",
                      g_bind_mounts[i].host_path, cmp_path + len);
+            if (out_slot != NULL) *out_slot = i;
             return true;
         }
     }
     return false;
+}
+
+static bool bind_mount_translate_path(const char *path, char *out_path, size_t out_size) {
+    return bind_mount_translate_path_slot(path, out_path, out_size, NULL);
 }
 
 /* Check if a path is at or under a bind mount prefix.
@@ -262,7 +276,8 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
      * instead of relying on symlink traversal (which iOS sandbox may block). */
     char host_abs[PATH_MAX];
     struct fd *fd;
-    if (bind_mount_translate_path(path, host_abs, sizeof(host_abs))) {
+    int bind_slot = -1;
+    if (bind_mount_translate_path_slot(path, host_abs, sizeof(host_abs), &bind_slot)) {
         int real_flags = 0;
         if (flags & O_RDONLY_) real_flags |= O_RDONLY;
         if (flags & O_WRONLY_) real_flags |= O_WRONLY;
@@ -285,6 +300,7 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
         }
         fd->real_fd = fd_no;
         fd->dir = NULL;
+        fd->bind_mount = bind_slot + 1;
     } else {
         fd = realfs.open(mount, path, flags, 0666);
         if (IS_ERR(fd))

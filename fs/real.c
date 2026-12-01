@@ -430,7 +430,7 @@ int realfs_getpath(struct fd *fd, char *buf) {
      * This won't start with mount->source, so the normal prefix strip fails.
      * Detect and translate back to the Linux path. */
     char linux_path[MAX_PATH];
-    if (fakefs_bind_mount_resolve_path(buf, linux_path, sizeof(linux_path))) {
+    if (fakefs_bind_mount_resolve_path_via(fd->bind_mount - 1, buf, linux_path, sizeof(linux_path))) {
         if (strstr(buf, "minis") != NULL)
             fprintf(stderr, "realfs_getpath: bind_mount_resolve OK: \"%s\" -> \"%s\"\n", buf, linux_path);
         strlcpy(buf, linux_path, MAX_PATH);
