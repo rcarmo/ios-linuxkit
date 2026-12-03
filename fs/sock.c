@@ -1,7 +1,9 @@
 #include <fcntl.h>
 #include <netinet/tcp.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -445,6 +447,25 @@ static void unix_abstract_release(struct unix_abstract *name) {
 
 const char *sock_tmp_prefix = "/tmp/ishsock";
 
+static atomic_bool ipv6_reaches_out = true;
+
+void sock_set_ipv6_reaches_out(bool reaches) {
+    atomic_store(&ipv6_reaches_out, reaches);
+}
+
+// When the host's IPv6 goes nowhere, guest connects to IPv6 beyond this
+// device and its network fail at once instead of waiting for a timeout:
+// resolvers then sort IPv4 first, and clients move on to it.
+static bool sockaddr_goes_nowhere(const void *sockaddr) {
+    const struct sockaddr_in6 *in6 = sockaddr;
+    if (in6->sin6_family != AF_INET6 || atomic_load(&ipv6_reaches_out))
+        return false;
+    const struct in6_addr *address = &in6->sin6_addr;
+    bool unique_local = (address->s6_addr[0] & 0xfe) == 0xfc;
+    return !IN6_IS_ADDR_LOOPBACK(address) && !IN6_IS_ADDR_V4MAPPED(address) &&
+        !IN6_IS_ADDR_LINKLOCAL(address) && !IN6_IS_ADDR_UNSPECIFIED(address) && !unique_local;
+}
+
 static int sockaddr_read_bind(addr_t sockaddr_addr, void *sockaddr, uint_t *sockaddr_len, struct fd *bind_fd) {
     // Make sure we can read things without overflowing buffers
     if (*sockaddr_len < 2)
@@ -588,6 +609,8 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     if (err < 0)
         return err;
 
+    if (sockaddr_goes_nowhere(&sockaddr))
+        return _ENETUNREACH;
     err = connect(sock->real_fd, (void *) &sockaddr, sockaddr_len);
     if (err < 0) {
         int ce = errno;
@@ -913,6 +936,9 @@ int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, a
     if (sockaddr_addr) {
         err = sockaddr_read(sockaddr_addr, &sockaddr, &sockaddr_len);
         if (err < 0)
+            goto error;
+        err = _ENETUNREACH;
+        if (sockaddr_goes_nowhere(&sockaddr))
             goto error;
     }
 
