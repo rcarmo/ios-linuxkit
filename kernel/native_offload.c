@@ -658,6 +658,7 @@ static void apply_exec_semantics(const char *guest_file) {
 
     current->did_exec = true;
     vfork_notify(current);
+    exec_end_other_threads();
     fdtable_do_cloexec(current->files);
 
     if (current->sighand) {
