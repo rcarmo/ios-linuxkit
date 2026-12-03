@@ -692,6 +692,13 @@ static void fiber_block_free(struct asbestos *asbestos, struct fiber_block *bloc
 static void fiber_free_jetsam(struct asbestos *asbestos);
 static void fiber_resize_hash(struct asbestos *asbestos, size_t new_size);
 
+#ifdef ISH_JIT
+// Every address space, for asbestos_jit_flush(). Lock order: all_lock, then
+// an asbestos's jetsam_lock and lock.
+static lock_t all_lock = LOCK_INITIALIZER;
+static struct list all_asbestos = {&all_asbestos, &all_asbestos};
+#endif
+
 struct asbestos *asbestos_new(struct mmu *mmu) {
     struct asbestos *asbestos = calloc(1, sizeof(struct asbestos));
     asbestos->mmu = mmu;
@@ -703,10 +710,20 @@ struct asbestos *asbestos_new(struct mmu *mmu) {
     atomic_init(&asbestos->invalidate_gen, 0);
     atomic_init(&asbestos->jit_active_threads, 0);
     atomic_init(&asbestos->jetsam_gen, 0);
+#ifdef ISH_JIT
+    lock(&all_lock);
+    list_add(&all_asbestos, &asbestos->all);
+    unlock(&all_lock);
+#endif
     return asbestos;
 }
 
 void asbestos_free(struct asbestos *asbestos) {
+#ifdef ISH_JIT
+    lock(&all_lock);
+    list_remove(&asbestos->all);
+    unlock(&all_lock);
+#endif
     for (size_t i = 0; i < asbestos->hash_size; i++) {
         struct fiber_block *block, *tmp;
         if (list_null(&asbestos->hash[i]))
@@ -797,6 +814,49 @@ void asbestos_invalidate_all(struct asbestos *asbestos) {
         atomic_fetch_add_explicit(&asbestos->invalidate_gen, 1, memory_order_release);
     unlock(&asbestos->lock);
 }
+
+#ifdef ISH_JIT
+// The JIT's code region is full: invalidate every block holding code in it
+// or waiting to be hot, in every address space, and free those no thread is
+// running. The rest go
+// with their address space's jetsam; the last one freed lets the JIT reuse
+// the region (jit.c, "recycling"). Call with no asbestos lock held and
+// outside guest code.
+static void asbestos_jit_flush(void) {
+    lock(&all_lock);
+    struct asbestos *asbestos;
+    list_for_each_entry(&all_asbestos, asbestos, all) {
+        lock(&asbestos->lock);
+        bool did_invalidate = false;
+        for (size_t bucket = 0; bucket < FIBER_PAGE_HASH_SIZE; bucket++) {
+            struct list *blocks = &asbestos->page_hash[bucket].blocks[0];
+            if (list_null(blocks))
+                continue;
+            struct fiber_block *block, *tmp;
+            list_for_each_entry_safe(blocks, block, tmp, page[0]) {
+                // Blocks waiting to be hot go too: compiled again, they
+                // cost little, and their gadgets go back to the heap.
+                if (!jit_block_holds_code(block) && !jit_block_waits(block))
+                    continue;
+                fiber_block_disconnect(asbestos, block);
+                block->is_jetsam = true;
+                list_add(&asbestos->jetsam, &block->jetsam);
+                did_invalidate = true;
+            }
+        }
+        if (did_invalidate)
+            atomic_fetch_add_explicit(&asbestos->invalidate_gen, 1, memory_order_release);
+        unlock(&asbestos->lock);
+        if (did_invalidate && write_wrtrylock(&asbestos->jetsam_lock)) {
+            lock(&asbestos->lock);
+            fiber_free_jetsam(asbestos);
+            unlock(&asbestos->lock);
+            write_wrunlock(&asbestos->jetsam_lock);
+        }
+    }
+    unlock(&all_lock);
+}
+#endif
 
 static struct fiber_block *fiber_lookup(struct asbestos *asbestos, addr_t addr);
 #if defined(GUEST_ARM64) && !defined(DISABLE_BLOCK_CHAINING)
@@ -969,7 +1029,7 @@ static struct fiber_block *fiber_block_compile(addr_t ip, struct tlb *tlb) {
     TRACE("%d %08x --- compiling:\n", current_pid(), ip);
     gen_start(ip, &state);
 #ifdef ISH_JIT
-    struct jit_units *units = jit_units_begin();
+    struct jit_units *units = jit_units_begin(ip);
 #endif
     while (!state.oom) {
 #ifdef ISH_JIT
@@ -1120,6 +1180,13 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     frame->last_block = NULL;
     frame->cpu = *cpu;
     assert(asbestos->mmu == cpu->mmu);
+    // Every 1024 blocks the thread leaves for the timer (INT_TIMER), letting
+    // go of its address space's locks. Chained gadgets and native code count
+    // the blocks they run themselves and come back here when the count is a
+    // multiple of 1024, after which this loop's own count is one past it: so
+    // the timer is due once the count has crossed into another 1024, wherever
+    // it was counted.
+    uint32_t tick = (uint32_t) frame->cpu.cycle >> 10;
 
     int interrupt = INT_NONE;
     int crash_retry_count = 0;
@@ -1175,6 +1242,32 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         } else {
             ARM64_BLOCK_STAT_INC(arm64_block_stats_cache_hits);
         }
+#ifdef ISH_JIT
+        if (jit_block_wants_code(block)) {
+            // Replace it like an invalidation would: threads still running
+            // it keep it until the jetsam goes, their caches drop it.
+            lock(&asbestos->lock);
+            if (!block->is_jetsam) {
+                jit_compile_hot = true;
+                struct fiber_block *fresh = fiber_block_compile(ip, tlb);
+                jit_compile_hot = false;
+                if (fresh != NULL) {
+                    fiber_block_disconnect(asbestos, block);
+                    block->is_jetsam = true;
+                    list_add(&asbestos->jetsam, &block->jetsam);
+                    atomic_fetch_add_explicit(&asbestos->invalidate_gen, 1, memory_order_release);
+                    fiber_insert(asbestos, fresh);
+                    memset(cache, 0, sizeof(tlb->block_cache));
+                    tlb->block_cache_gen = asbestos_invalidate_gen_load(asbestos);
+                    memset(frame->ret_cache, 0, sizeof(frame->ret_cache));
+                    frame->last_block = NULL;
+                    cache[cache_index] = fresh;
+                    block = fresh;
+                }
+            }
+            unlock(&asbestos->lock);
+        }
+#endif
         struct fiber_block *last_block = frame->last_block;
         if (last_block != NULL &&
                 !last_block->is_jetsam && !block->is_jetsam &&
@@ -1320,7 +1413,7 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 __atomic_load_n(frame->cpu.poked_ptr, __ATOMIC_RELAXED) &&
                 __atomic_exchange_n(frame->cpu.poked_ptr, false, __ATOMIC_ACQUIRE))
             interrupt = INT_TIMER;
-        if (interrupt == INT_NONE && (++frame->cpu.cycle & ((1 << 10) - 1)) == 0)
+        if (interrupt == INT_NONE && (uint32_t) ++frame->cpu.cycle >> 10 != tick)
             interrupt = INT_TIMER;
     }
     // _poked is owned by the live poked_ptr channel. Do not restore the stale
@@ -1402,6 +1495,10 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     } else {
         unlock(&asbestos->lock);
     }
+#ifdef ISH_JIT
+    if (jit_flush_wanted())
+        asbestos_jit_flush();
+#endif
 
     return interrupt;
 }

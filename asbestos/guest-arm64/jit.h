@@ -21,7 +21,10 @@
 // its JIT layout). Tuning / diagnostics: ISH_JIT_PIN=0, ISH_JIT_LINK=0,
 // ISH_JIT_LOOP=0, ISH_JIT_SIMD=0, ISH_JIT_STATS=1, ISH_JIT_DUMP=<file>,
 // ISH_JIT_MAP=<file> (native code -> guest module and file offset),
-// ISH_JIT_STUBS=0 (diagnostic inline PIC block-end slow paths).
+// ISH_JIT_STUBS=0 (diagnostic inline PIC block-end slow paths),
+// ISH_JIT_REGION_KB=<n> (the code region's size, default 48 MB; a tiny one
+// exercises its recycling), ISH_JIT_HOT=<n> (run-loop entries before a block
+// is translated, default 32; 0 translates every block when compiled).
 //
 // ISH_JIT_PIC=1 emits position-independent code (jit.c, "PIC"): nothing in it
 // depends on where the guest module or its blocks live, and a registry reuses
@@ -62,7 +65,7 @@ struct fiber_block;
 struct tlb;
 
 // Compile-side hooks (fiber_block_compile).
-struct jit_units *jit_units_begin(void);   // NULL when the JIT is off
+struct jit_units *jit_units_begin(addr_t ip);   // NULL when the block isn't translated now
 struct jit_step { unsigned size; addr_t ip; unsigned follow_depth; };
 static inline struct jit_step jit_step_begin(const struct gen_state *state) {
     return (struct jit_step) {state->size, state->ip, state->b_follow_depth};
@@ -82,6 +85,23 @@ struct asbestos;
 // The address space is going away: release its module contexts.
 void jit_asbestos_free(struct asbestos *asbestos);
 
+// The code region is full: true once, for the thread that should invalidate
+// every block holding code (asbestos_jit_flush()) so that it can be reused.
+bool jit_flush_wanted(void);
+bool jit_block_holds_code(const struct fiber_block *block);
+// The run loop is about to run block: true when it should be compiled again
+// to be translated (with jit_compile_hot set), because it has now run often
+// enough or was compiled while the region was full, which has room again.
+// Counts the entries of blocks that are waiting to be hot.
+bool jit_block_wants_code(struct fiber_block *block);
+// The block runs on gadgets until jit_block_wants_code() says otherwise, so
+// it is entered only through the run loop, where every entry counts: nothing
+// chains to it, and native code that finds it in the block cache leaves to
+// the run loop rather than entering it.
+bool jit_block_waits(const struct fiber_block *block);
+// Set around a compile that should translate the block right away.
+extern __thread bool jit_compile_hot;
+
 // Block chaining (asbestos lock held): patch / restore the direct branch in
 // `from`'s native exit for jump_ip[i]. No-ops for blocks without one.
 void jit_link(struct fiber_block *from, int i, struct fiber_block *to);
@@ -95,6 +115,12 @@ bool jit_chain_ok(struct fiber_block *from, int i, struct fiber_block *to);
 // true: from's native code now enters `to` itself; the caller records the
 // relation so that `to` leaving the cache unlinks it (jit_unlink()).
 bool jit_chain_refused(struct fiber_block *from, int i, struct fiber_block *to);
+
+// Maps the code region now, once, and answers whether the JIT can run. On
+// an iOS device that needs a debugger to have attached (StikDebug; with TXM
+// its universal.js script, still attached and waiting), so an app calls it at
+// launch, before Linux boots; later calls answer the same. ISH_JIT=0: false.
+bool ish_jit_prepare(void);
 
 // Leave the thread's JIT write mode (if a compile or link entered it) before
 // running guest code.

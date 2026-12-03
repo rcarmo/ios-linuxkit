@@ -83,6 +83,9 @@ static _Atomic uint64_t st_unsupported_insns, st_fail_regs;
 static _Atomic uint64_t st_block_ends, st_block_end_fail, st_links, st_loops;
 static _Atomic uint64_t st_shared, st_aot, st_aot_moved, st_aot_busy, st_aot_fixed;
 static _Atomic uint64_t st_find_ticks;   // jit_ticks() spent in aot_lookup()
+static _Atomic uint64_t st_faults;       // host faults in native accesses, recovered
+static _Atomic uint64_t st_cold, st_hot;  // blocks compiled cold, and translated once hot
+static _Atomic size_t st_region_peak;    // highest region_used
 
 // ---------------------------------------------------------------- code region
 //
@@ -158,24 +161,353 @@ static bool map_jit(void) {
     return false;
 #endif
 }
+
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+// ---------------------------------------------------------------- iOS devices
+//
+// An iOS app gets executable memory only while it counts as debugged
+// (CS_DEBUGGED, set once a debugger such as StikDebug attaches, and kept
+// after it detaches). Without TXM that is all the dual mapping needs. With
+// TXM (iOS 26 on A15/M2 and later, every device on iOS 27) the debugger must
+// make the executable pages itself: StikDebug's universal.js script answers
+// `brk #0xf00d` with x16 = 1 (x0 = 0 to let it choose, x1 = size; the
+// region comes back in x0), and x16 = 0 lets it detach. A brk with no script
+// listening kills the process, so it's only made while one is attached.
+
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+#define CS_OPS_STATUS 0
+#define CS_DEBUGGED 0x10000000
+int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+
+static bool ios_traced(void) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    struct kinfo_proc info;
+    size_t size = sizeof(info);
+    memset(&info, 0, sizeof(info));
+    if (sysctl(mib, 4, &info, &size, NULL, 0) != 0)
+        return false;
+    return (info.kp_proc.p_flag & P_TRACED) != 0;
+}
+
+static bool ios_cs_debugged(void) {
+    uint32_t flags = 0;
+    if (csops(getpid(), CS_OPS_STATUS, &flags, sizeof(flags)) != 0)
+        return false;
+    return (flags & CS_DEBUGGED) != 0;
+}
+
+// StikDebug's rule (ProcessInfo.hasTXM): iOS 27 everywhere but iPad8,11/12;
+// iOS 26 from iPhone14,2 and iPad14,5, where "14,10" reads as 14.10.
+static bool ios_has_txm(void) {
+    char os[32] = "", machine[64] = "";
+    size_t len = sizeof(os);
+    if (sysctlbyname("kern.osproductversion", os, &len, NULL, 0) != 0)
+        return false;
+    len = sizeof(machine);
+    if (sysctlbyname("hw.machine", machine, &len, NULL, 0) != 0)
+        return false;
+    int major = atoi(os);
+    if (major >= 27)
+        return strcmp(machine, "iPad8,11") != 0 && strcmp(machine, "iPad8,12") != 0;
+    if (major < 26)
+        return false;
+    bool ipad = strncmp(machine, "iPad", 4) == 0;
+    bool iphone = strncmp(machine, "iPhone", 6) == 0;
+    if (!ipad && !iphone)
+        return false;
+    int generation = 0, model = 0;
+    if (sscanf(machine + (ipad ? 4 : 6), "%d,%d", &generation, &model) != 2)
+        return false;
+    double scale = 1;
+    for (int m = model; m > 0; m /= 10)
+        scale *= 10;
+    return generation + model / scale >= (ipad ? 14.5 : 14.2);
+}
+
+__attribute__((naked, noinline)) static void *txm_prepare_region(void *address, size_t size) {
+    __asm__("mov x16, #1\n brk #0xf00d\n ret");
+}
+
+__attribute__((naked, noinline)) static void txm_detach(void) {
+    __asm__("mov x16, #0\n brk #0xf00d\n ret");
+}
+
+// The script stays attached until the detach, so it detaches whatever failed.
+static bool map_txm(void) {
+    void *rx = txm_prepare_region(NULL, REGION_SIZE);
+    bool got = rx != NULL && ((uintptr_t) rx & 0x3fff) == 0 && (uintptr_t) rx < (1ull << 36);
+    vm_address_t rw = 0;
+    vm_prot_t cur, max;
+    if (got)
+        got = vm_remap(mach_task_self(), &rw, REGION_SIZE, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                       (vm_address_t) rx, false, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS &&
+              mprotect((void *) rw, REGION_SIZE, PROT_READ | PROT_WRITE) == 0;
+    txm_detach();
+    if (!got)
+        return false;
+    region = rx;
+    rw_delta = (intptr_t) rw - (intptr_t) rx;
+    dual_map = true;
+    return true;
+}
+
+static sigjmp_buf probe_env;
+
+static void probe_fault(int sig) {
+    (void) sig;
+    siglongjmp(probe_env, 1);
+}
+
+// The flags can say yes while the region still doesn't run code (mprotect
+// succeeds and the first jump faults), so one `ret` runs there first. Only
+// called before Linux boots: it borrows the fault handlers for that call.
+static bool region_runs_code(void) {
+    uint32_t *rw = (uint32_t *) (region + rw_delta);
+    *rw = 0xd65f03c0;
+    sys_icache_invalidate(rw, 4);
+    sys_icache_invalidate(region, 4);
+
+    struct sigaction probe = {.sa_handler = probe_fault, .sa_flags = SA_NODEFER};
+    struct sigaction old_bus, old_segv;
+    sigemptyset(&probe.sa_mask);
+    sigaction(SIGBUS, &probe, &old_bus);
+    sigaction(SIGSEGV, &probe, &old_segv);
+    bool ran = false;
+    if (sigsetjmp(probe_env, 1) == 0) {
+        // A raw call: the region's code is unsigned.
+        __asm__ volatile("blr %0" : : "r"(region) : "x30", "memory");
+        ran = true;
+    }
+    sigaction(SIGBUS, &old_bus, NULL);
+    sigaction(SIGSEGV, &old_segv, NULL);
+    return ran;
+}
+
+static bool map_ios(void) {
+    bool mapped;
+    if (ios_has_txm())
+        mapped = ios_traced() && ios_cs_debugged() && map_txm();
+    else
+        mapped = ios_cs_debugged() && map_dual();
+    if (mapped && !region_runs_code()) {
+        fprintf(stderr, "JIT: the code region doesn't run code, running gadgets only\n");
+        region = NULL;
+        return false;
+    }
+    return mapped;
+}
 #endif
+
+static pthread_once_t region_once = PTHREAD_ONCE_INIT;
+static bool region_mapped;
+
+static void map_region(void) {
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    region_mapped = map_ios();
+#else
+    bool dual = !TARGET_OS_OSX || getenv("ISH_JIT_DUALMAP") != NULL;
+    region_mapped = dual ? map_dual() : map_jit();
+#endif
+}
+#endif
+
+bool ish_jit_prepare(void) {
+#ifdef ISH_JIT_NO_EMIT
+    return false;
+#else
+    if (env_off("ISH_JIT"))
+        return false;
+    pthread_once(&region_once, map_region);
+    return region_mapped;
+#endif
+}
+
+// The region is reserved at REGION_SIZE, but only its first region_limit
+// bytes are used, so that its resident pages stay within what an iOS app may
+// keep (ISH_JIT_REGION_KB=<n>: n KB after the stubs; a tiny one tests the
+// recycling). With only hot blocks translated (ISH_JIT_HOT), 48 MB holds a
+// Dart VM's startup without a flush, and a cold `dart analyze` with two.
+#define REGION_DEFAULT_KB (48u << 10)
+static size_t region_limit = REGION_SIZE;
+
+static void region_note_peak(size_t used) {
+    size_t peak = atomic_load_explicit(&st_region_peak, memory_order_relaxed);
+    while (used > peak && !atomic_compare_exchange_weak_explicit(&st_region_peak, &peak, used,
+                                                                 memory_order_relaxed, memory_order_relaxed))
+        ;
+}
 
 static uint8_t *region_alloc(size_t bytes) {
     // Failed reservations must not consume space (or wrap the cursor). Check
     // before rounding too: SIZE_MAX would otherwise round down to zero.
-    if (!region || !bytes || bytes > REGION_SIZE)
+    if (!region || !bytes || bytes > region_limit)
         return NULL;
     size_t aligned = (bytes + 15) & ~(size_t) 15;
     size_t off = atomic_load_explicit(&region_used, memory_order_relaxed);
     for (;;) {
-        if (off > REGION_SIZE || aligned > REGION_SIZE - off) {
+        if (off > region_limit || aligned > region_limit - off) {
             atomic_store_explicit(&region_exhausted, true, memory_order_relaxed);
             return NULL;
         }
         if (atomic_compare_exchange_weak_explicit(&region_used, &off, off + aligned,
-                                                  memory_order_relaxed, memory_order_relaxed))
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+            region_note_peak(off + aligned);
             return region + off;
+        }
     }
+}
+
+// ---- recycling the region
+//
+// A translation is reachable only from the block it was made for (its code
+// stream, its native entry, direct links from other blocks' translations,
+// which fiber_block_disconnect() undoes). So once every block holding code
+// in the region has been freed, no thread can be running any of it, and the
+// region starts over after the shared stubs. When it is full:
+//   1. block_alloc() refuses space and asks for a flush (jit_flush_wanted()),
+//   2. a thread outside guest code invalidates every block holding code in
+//      every address space (asbestos_jit_flush()), which frees them as each
+//      address space's jetsam goes (no thread of it running guest code),
+//   3. the last of them to be freed resets the region (jit_block_free()).
+// Blocks compiled in between keep their gadgets (those the threads run right
+// after the flush among them); jit_block_wants_code() lets the run loop
+// compile them again once the region has room.
+static pthread_mutex_t region_mu = PTHREAD_MUTEX_INITIALIZER;
+static size_t region_floor;      // end of the stubs, which are never recycled
+static unsigned long region_holders;   // blocks holding code (region_mu)
+static _Atomic bool region_full;   // refusing space until the holders are gone
+static _Atomic bool flush_wanted;
+static _Atomic unsigned region_epoch = 1;   // bumped by every reset
+static _Atomic uint64_t st_flushes;
+
+static void fault_pages_clear(void);
+
+static void hot_seen_age(void);
+
+static void region_reset(void) {
+    fault_pages_clear();
+    hot_seen_age();
+    atomic_store_explicit(&region_used, region_floor, memory_order_relaxed);
+    atomic_store_explicit(&region_exhausted, false, memory_order_relaxed);
+    region_full = false;
+    atomic_fetch_add_explicit(&region_epoch, 1, memory_order_release);
+    atomic_fetch_add_explicit(&st_flushes, 1, memory_order_relaxed);
+}
+
+// Space for a translation of block b. PIC translations are shared through the
+// registry and never recycled.
+static uint8_t *block_alloc(struct fiber_block *b, size_t bytes) {
+    if (pic_on)
+        return region_alloc(bytes);
+    pthread_mutex_lock(&region_mu);
+    uint8_t *dst = NULL;
+    if (!region_full) {
+        dst = region_alloc(bytes);
+        if (!dst && !region_holders) {
+            region_reset();
+            dst = region_alloc(bytes);
+        }
+    }
+    if (dst && !b->jit_holds) {
+        b->jit_holds = true;
+        region_holders++;
+    }
+    if (!dst && !region_full) {
+        region_full = true;
+        atomic_store_explicit(&flush_wanted, true, memory_order_release);
+    }
+    if (!dst)
+        b->jit_retry = true;
+    pthread_mutex_unlock(&region_mu);
+    return dst;
+}
+
+// ---- hotness
+//
+// Most blocks run a handful of times (startup, one-off paths), and their
+// translations would only take region space and push the hot ones out. So a
+// block is first compiled to gadgets alone, with jit_wait = hot_after. Nothing
+// chains to it and native code doesn't enter it from the block cache, so
+// every entry goes through the run loop, which counts it
+// (jit_block_wants_code()) and, at hot_after, compiles the block again with
+// its translation, replacing it like a retry. A region flush drops waiting
+// blocks too, so their gadgets don't outlive the code that was hot.
+static unsigned hot_after = 32;    // ISH_JIT_HOT=<n>; 0: translate at once
+static __thread bool compile_cold;   // the block being compiled waits to be hot
+__thread bool jit_compile_hot;
+
+bool jit_block_wants_code(struct fiber_block *b) {
+    bool room = !atomic_load_explicit(&region_full, memory_order_relaxed);
+    unsigned wait = __atomic_load_n(&b->jit_wait, __ATOMIC_RELAXED);
+    if (wait > 1) {
+        // racy between threads: a lost count only delays the translation
+        __atomic_store_n(&b->jit_wait, (unsigned short) (wait - 1), __ATOMIC_RELAXED);
+        return false;
+    }
+    if (wait == 1)
+        return room;
+    return b->jit_retry && room;
+}
+
+bool jit_block_waits(const struct fiber_block *b) {
+    return __atomic_load_n(&b->jit_wait, __ATOMIC_RELAXED) != 0;
+}
+
+// Blocks translated during this region epoch and the one before: compiled
+// again (after a flush, or in another process running the same code), they
+// are translated right away rather than earning it again. A bit per hash of
+// the guest address; a collision only translates a block early.
+#define HOT_SEEN_BITS 21
+static _Atomic uint64_t hot_seen[2][(1u << HOT_SEEN_BITS) / 64];
+static _Atomic unsigned hot_seen_cur;
+
+static unsigned hot_seen_bit(addr_t ip) {
+    return (unsigned) ((ip >> 2) ^ (ip >> (2 + HOT_SEEN_BITS))) & ((1u << HOT_SEEN_BITS) - 1);
+}
+
+static bool hot_seen_has(addr_t ip) {
+    unsigned bit = hot_seen_bit(ip);
+    uint64_t mask = 1ull << (bit & 63);
+    return ((atomic_load_explicit(&hot_seen[0][bit / 64], memory_order_relaxed) |
+             atomic_load_explicit(&hot_seen[1][bit / 64], memory_order_relaxed)) & mask) != 0;
+}
+
+static void hot_seen_add(addr_t ip) {
+    unsigned bit = hot_seen_bit(ip);
+    unsigned cur = atomic_load_explicit(&hot_seen_cur, memory_order_relaxed);
+    if (!(atomic_load_explicit(&hot_seen[cur][bit / 64], memory_order_relaxed) & 1ull << (bit & 63)))
+        atomic_fetch_or_explicit(&hot_seen[cur][bit / 64], 1ull << (bit & 63), memory_order_relaxed);
+}
+
+// A new region epoch: what was hot before the last one is forgotten.
+static void hot_seen_age(void) {
+    unsigned old = atomic_load_explicit(&hot_seen_cur, memory_order_relaxed) ^ 1;
+    for (size_t i = 0; i < (1u << HOT_SEEN_BITS) / 64; i++)
+        atomic_store_explicit(&hot_seen[old][i], 0, memory_order_relaxed);
+    atomic_store_explicit(&hot_seen_cur, old, memory_order_relaxed);
+}
+
+bool jit_flush_wanted(void) {
+    return atomic_load_explicit(&flush_wanted, memory_order_relaxed) &&
+        atomic_exchange_explicit(&flush_wanted, false, memory_order_acquire);
+}
+
+bool jit_block_holds_code(const struct fiber_block *b) {
+    return b->jit_holds;
+}
+
+static void block_release(struct fiber_block *b) {
+    if (!b->jit_holds)
+        return;
+    pthread_mutex_lock(&region_mu);
+    b->jit_holds = false;
+    if (--region_holders == 0 && region_full)
+        region_reset();
+    pthread_mutex_unlock(&region_mu);
 }
 
 // MAP_JIT W^X is per thread and only this thread's fiber runs its native
@@ -333,6 +665,9 @@ struct em {
     uint8_t npromo;
     int8_t promo_g[8], donor_g[8], promo_h[8];
     int loop_head, body_end;
+    // Non-PIC: the segment's guest accesses, for jit_crash_recover().
+    struct { unsigned at; bool write; uint64_t pc; } site[512];
+    unsigned nsite;
 };
 
 static void put(struct em *e, uint32_t x) {
@@ -744,11 +1079,106 @@ static void tlb_lookup(struct em *e, unsigned bytes, bool write, unsigned spos) 
     put(e, 0x8B000000u | (T_A << 16) | (T_E << 5) | T_A);      // add x9, x11, x9
 }
 
+// ---- fault table
+//
+// Where the guest accesses of non-PIC translations are, so that their code
+// needs no checkpoint (emit_guest_access()). A segment's record is filed
+// under the region page its code starts in; segments are at most 32 KB, so a
+// lookup walks back over the pages before the faulting one. Records are
+// immutable once published and live until the region is reset: a fault comes
+// from code that is running, so its record can't be going away.
+#define FAULT_PAGE_BITS 12
+#define FAULT_SEG_PAGES (sizeof(((struct em *) 0)->buf) >> FAULT_PAGE_BITS)
+struct fault_site {
+    uint32_t at;             // instruction index in the segment
+    bool write, promoted;    // promoted: in a loop body, registers as in pin[]
+    uint64_t pc;             // guest address of the instruction
+};
+struct fault_seg {
+    struct fault_seg *next;  // the page's previous record
+    uintptr_t start, end;    // the segment's code
+    int8_t pin[33];          // guest -> host register at promoted sites
+    unsigned nsites;
+    struct fault_site site[];
+};
+static struct fault_seg *_Atomic *fault_pages;   // per region page, newest first
+static pthread_mutex_t fault_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static bool fault_seg_add(const struct em *e, uint8_t *code) {
+    if (!fault_pages)
+        return false;
+    struct fault_seg *seg = malloc(sizeof(*seg) + e->nsite * sizeof(seg->site[0]));
+    if (!seg)
+        return false;
+    seg->start = (uintptr_t) code;
+    seg->end = (uintptr_t) code + 4 * e->n;
+    memcpy(seg->pin, e->pin, sizeof(seg->pin));
+    seg->nsites = e->nsite;
+    for (unsigned i = 0; i < e->nsite; i++) {
+        seg->site[i].at = e->site[i].at;
+        seg->site[i].write = e->site[i].write;
+        seg->site[i].promoted = e->loop && (int) e->site[i].at >= e->loop_head &&
+            (e->body_end < 0 || (int) e->site[i].at < e->body_end);
+        seg->site[i].pc = e->site[i].pc;
+    }
+    size_t page = (seg->start - (uintptr_t) region) >> FAULT_PAGE_BITS;
+    pthread_mutex_lock(&fault_mu);
+    seg->next = atomic_load_explicit(&fault_pages[page], memory_order_relaxed);
+    atomic_store_explicit(&fault_pages[page], seg, memory_order_release);
+    pthread_mutex_unlock(&fault_mu);
+    return true;
+}
+
+static const struct fault_site *fault_site_find(uintptr_t pc, const struct fault_seg **seg_out) {
+    if (!fault_pages || pc < (uintptr_t) region || pc >= (uintptr_t) region + REGION_SIZE)
+        return NULL;
+    size_t page = (pc - (uintptr_t) region) >> FAULT_PAGE_BITS;
+    for (size_t back = 0; back <= FAULT_SEG_PAGES && back <= page; back++) {
+        const struct fault_seg *seg = atomic_load_explicit(&fault_pages[page - back], memory_order_acquire);
+        for (; seg; seg = seg->next) {
+            if (pc < seg->start || pc >= seg->end)
+                continue;
+            for (unsigned i = 0; i < seg->nsites; i++) {
+                if (seg->start + 4 * (uintptr_t) seg->site[i].at == pc) {
+                    *seg_out = seg;
+                    return &seg->site[i];
+                }
+            }
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+// The region is being reset (region_mu held, no block holds code).
+static void fault_pages_clear(void) {
+    if (!fault_pages)
+        return;
+    pthread_mutex_lock(&fault_mu);
+    for (size_t page = 0; page < REGION_SIZE >> FAULT_PAGE_BITS; page++) {
+        struct fault_seg *seg = atomic_load_explicit(&fault_pages[page], memory_order_relaxed);
+        atomic_store_explicit(&fault_pages[page], NULL, memory_order_relaxed);
+        while (seg) {
+            struct fault_seg *next = seg->next;
+            free(seg);
+            seg = next;
+        }
+    }
+    pthread_mutex_unlock(&fault_mu);
+}
+
 // Emit exactly one faultable host access. All guest state is canonical in the
-// frame BEFORE the instruction: write-through lazy/vector values already are;
-// pinned/promoted values are saved here without replacing live host registers.
-// Only this host instruction's PC is recoverable. ADR survives recording and
-// relocation unchanged, so the same protocol works in read-only AOT images.
+// frame BEFORE the instruction except the pinned/promoted registers: write-
+// through lazy/vector values already are. Only this host instruction's PC is
+// recoverable.
+// - Non-PIC code emits the access alone and records it in the fault table:
+//   jit_crash_recover() finds its guest PC there and takes the pinned and
+//   promoted values from the host registers the fault left.
+// - PIC code is shared and can be recorded for AOT images, so it carries the
+//   checkpoint itself: pinned/promoted values are saved here without
+//   replacing live host registers, then the access's guest PC, address and
+//   host PC. ADR survives recording and relocation unchanged, so the same
+//   protocol works in read-only AOT images.
 // x1 is the frame's CPU base; ADD-immediate and STR-immediate encodings below
 // require these layout properties. A layout change must fail at build time.
 _Static_assert(offsetof(struct fiber_frame, cpu) == 0, "native checkpoint base");
@@ -780,6 +1210,19 @@ static void emit_pinned_snapshot(struct em *e) {
 }
 
 static void emit_guest_access(struct em *e, uint32_t insn, bool write) {
+    if (!pic_on) {
+        // The fault table says where this access is (fault_seg_add()).
+        if (e->nsite == sizeof(e->site) / sizeof(e->site[0])) {
+            e->fail = true;
+            return;
+        }
+        e->site[e->nsite].at = e->n;
+        e->site[e->nsite].write = write;
+        e->site[e->nsite].pc = e->fault_pc;
+        e->nsite++;
+        put(e, insn);
+        return;
+    }
     emit_pinned_snapshot(e);
     if (n_pinned)
         put(e, 0xB9000000u | ((CPU_cycle / 4) << 10) | (1u << 5) | H_CYC);
@@ -1240,7 +1683,7 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
             emit_exit(e, stub_pos[s] == first_pos ? orig_first : b->code[stub_pos[s]]);
         }
     }
-    uint8_t *dst = e->fail ? NULL : region_alloc(e->n * 4);
+    uint8_t *dst = e->fail ? NULL : block_alloc(b, e->n * 4);
     if (!dst)
         return NULL;
     for (unsigned i = 0; i < e->nfix; i++) {
@@ -1268,6 +1711,8 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
         }
         e->buf[e->fix[i].at] = enc;
     }
+    if (!pic_on && e->nsite && !fault_seg_add(e, dst))
+        return NULL;   // its space stays unused until the region is recycled
     install_code(dst, e->buf, e->n);
     if (e->loop) {
         b->native_loop = (uint32_t *) (dst + 4 * e->loop_head);
@@ -1322,6 +1767,8 @@ static uintptr_t link_target(struct fiber_block *from, struct fiber_block *to) {
 // the site's literal names its code, since any block that claims the site
 // later would take the branch in every chain made while it was unlinked.
 bool jit_chain_ok(struct fiber_block *from, int i, struct fiber_block *to) {
+    if (jit_block_waits(to))
+        return false;
     if (!pic_on || !from->native_link[i])
         return true;
     uint32_t *site = from->native_link[i];
@@ -1845,9 +2292,16 @@ static void emit_indirect(struct em *e, struct fiber_block *b, const struct jit_
         }
         patch_here(e, slow);
     }
+    unsigned waits = 0;
+    if (hot_after) {
+        // a block waiting to be hot is entered from the run loop, which counts it
+        put(e, 0x79400000u | ((offsetof(struct fiber_block, jit_wait) / 2) << 10) | (9u << 5) | 8);  // ldrh w8, [x9, #jit_wait]
+        waits = e->n; put(e, 0x35000008u);                                       // cbnz w8, miss
+    }
     put(e, 0x91000000u | (FIBER_BLOCK_code << 10) | (9u << 5) | 28);             // add x28, x9, #code
     emit_native_dispatch_ex(e, true);
     patch_here(e, miss1); patch_here(e, miss2); patch_here(e, miss3);
+    if (waits) patch_here(e, waits);
     patch_here(e, miss4);
     if (miss5 != miss4) patch_here(e, miss5);
     set_last_block(e, b);
@@ -1953,6 +2407,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     e->fail = false;
     e->hflags = false;
     e->body_end = -1;
+    e->nsite = 0;
     unsigned covered = 0, real = 0;   // real: units that emitted code
     bool ended = false;
     e->b = b;
@@ -1976,7 +2431,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
     while (ui < U->n) {
         const struct jit_unit *u = &U->u[ui];
         if (u->last) {
-            unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
+            unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, nsite0 = e->nsite;
             uint8_t npool0 = e->npool, victim0 = e->victim;
             bool hf0 = e->hflags;
             int8_t host0[33], owner0[32];
@@ -1991,6 +2446,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
             } else {
                 e->link_at[0] = e->link_at[1] = -1;   // only the block end sets them
                 e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
+                e->nsite = nsite0;
                 e->victim = victim0;
                 memcpy(e->host, host0, sizeof(host0));
                 memcpy(e->owner, owner0, sizeof(owner0));
@@ -2000,7 +2456,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         if (!u->follow && (u->n == 0 || u->start == u->end))
             break;
         // snapshot for rollback
-        unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel;
+        unsigned n0 = e->n, nfix0 = e->nfix, nrel0 = e->nrel, nsite0 = e->nsite;
         uint8_t npool0 = e->npool, victim0 = e->victim;
         bool hf0 = e->hflags;
         int8_t host0[33], owner0[32];
@@ -2019,6 +2475,7 @@ static unsigned emit_segment(struct em *e, struct fiber_block *b, const struct j
         }
         if (!ok) {
             e->n = n0; e->nfix = nfix0; e->nrel = nrel0; e->npool = npool0; e->fail = false; e->hflags = hf0;
+            e->nsite = nsite0;
             e->victim = victim0;
             memcpy(e->host, host0, sizeof(host0));
             memcpy(e->owner, owner0, sizeof(owner0));
@@ -2282,6 +2739,7 @@ static bool one_mapping(const struct jit_units *U, int mod, uint64_t base) {
 }
 
 void jit_block_free(struct fiber_block *b) {
+    block_release(b);
     struct jit_ctx *ctx = b->jit_ctx;
     if (!ctx || !pic_on)
         return;
@@ -2988,11 +3446,38 @@ static void jit_translate(struct fiber_block *b, const struct jit_units *U, stru
 
 // Exact emitted-access recovery. The frame is supplied by dispatch, not by a
 // host helper's possibly clobbered x1. No locks, allocation, symbol lookup or
-// register-promotion inference is permitted in this signal path.
+// register-promotion inference is permitted in this signal path: non-PIC
+// sites come from the fault table, with the register map they were emitted
+// with, PIC sites from the checkpoint they stored.
 int jit_crash_recover(void *ucontext) {
     ucontext_t *uc = ucontext;
     uintptr_t pc = host_ctx_aarch64_pc(uc);
     struct fiber_frame *frame = jit_active_frame;
+    const struct fault_seg *seg = NULL;
+    const struct fault_site *site = frame && !pic_on ? fault_site_find(pc, &seg) : NULL;
+    if (site) {
+        if (host_ctx_aarch64_reg(uc, 1) != (uintptr_t) &frame->cpu)
+            return -1;
+        for (int g = 0; g <= G_SP; g++) {
+            int h = site->promoted ? seg->pin[g] : pin_of[g];
+            if (h < 0)
+                continue;
+            uint64_t v = host_ctx_aarch64_reg(uc, (unsigned) h);
+            if (g == G_SP)
+                frame->cpu.sp = v;
+            else
+                frame->cpu.regs[g] = v;
+        }
+        if (n_pinned)
+            memcpy(&frame->cpu.cycle, &(uint32_t) {(uint32_t) host_ctx_aarch64_reg(uc, H_CYC)}, 4);
+        frame->cpu.pc = site->pc;
+        frame->cpu.segfault_addr = (host_ctx_aarch64_reg(uc, T_A) - host_ctx_aarch64_reg(uc, T_E)) & 0xffffffffffffULL;
+        frame->cpu.segfault_was_write = site->write;
+        frame->jit_saved_pc = site->pc;
+        frame->native_fault_host_pc = 0;
+        atomic_fetch_add_explicit(&st_faults, 1, memory_order_relaxed);
+        return 1;
+    }
     if (frame && frame->native_fault_host_pc && frame->native_fault_host_pc == pc) {
         if (host_ctx_aarch64_reg(uc, 1) != (uintptr_t) &frame->cpu)
             return -1;
@@ -3001,6 +3486,7 @@ int jit_crash_recover(void *ucontext) {
         frame->cpu.segfault_was_write = frame->native_fault_write != 0;
         frame->jit_saved_pc = frame->native_fault_guest_pc;
         frame->native_fault_host_pc = 0;
+        atomic_fetch_add_explicit(&st_faults, 1, memory_order_relaxed);
         return 1;
     }
     // Never send an unrecognised native prologue/helper/exit through the old
@@ -3576,7 +4062,8 @@ void jit_report(void) {
     fprintf(stderr,
             "🛠  JIT(%s): blocks %llu, segments %llu, units %llu, code %llu KB, compile %.1f ms | "
             "block ends %llu (not translated %llu), direct links %llu, loop blocks %llu | "
-            "unsupported insns %llu, out of regs %llu | shared %llu, AOT %llu (%u images)\n",
+            "unsupported insns %llu, out of regs %llu | shared %llu, AOT %llu (%u images) | region flushes %llu, "
+            "faults recovered %llu | hot after %u: cold blocks %llu, made hot %llu | region peak %llu KB of %llu KB\n",
             aot_only ? "AOT-only, no runtime emission" :
                 dual_map ? (pic_on ? "dual-map, PIC" : "dual-map") : (pic_on ? "MAP_JIT, PIC" : "MAP_JIT"),
             (unsigned long long) st_blocks, (unsigned long long) st_segments,
@@ -3584,7 +4071,10 @@ void jit_report(void) {
             (unsigned long long) st_block_ends, (unsigned long long) st_block_end_fail,
             (unsigned long long) st_links, (unsigned long long) st_loops,
             (unsigned long long) st_unsupported_insns, (unsigned long long) st_fail_regs,
-            (unsigned long long) st_shared, (unsigned long long) st_aot, aot_nimages);
+            (unsigned long long) st_shared, (unsigned long long) st_aot, aot_nimages,
+            (unsigned long long) st_flushes, (unsigned long long) st_faults,
+            hot_after, (unsigned long long) st_cold, (unsigned long long) st_hot,
+            (unsigned long long) st_region_peak / 1024, (unsigned long long) region_limit / 1024);
 }
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
@@ -3600,7 +4090,7 @@ static void jit_init(void) {
     bool dual = !TARGET_OS_OSX || getenv("ISH_JIT_DUALMAP") != NULL;
 #ifndef ISH_JIT_NO_EMIT
     if (!only_images)
-        have_region = dual ? map_dual() : map_jit();
+        have_region = ish_jit_prepare();
 #endif
     bool have_images = aot_nregistered > 0;
     if (!have_region && !have_images) {
@@ -3652,6 +4142,15 @@ static void jit_init(void) {
         if (pic_on && n_pinned && !env_off("ISH_JIT_STUBS"))
             make_stubs();
 #endif
+        region_floor = atomic_load_explicit(&region_used, memory_order_relaxed);
+        if (!pic_on && !(fault_pages = calloc(REGION_SIZE >> FAULT_PAGE_BITS, sizeof(*fault_pages))))
+            return;
+        const char *limit = getenv("ISH_JIT_REGION_KB");
+        size_t limit_kb = limit && atoll(limit) > 0 ? (size_t) atoll(limit) : REGION_DEFAULT_KB;
+        if (pic_on)
+            limit_kb = REGION_SIZE / 1024;   // PIC translations are never recycled
+        if (limit_kb * 1024 < REGION_SIZE - region_floor)
+            region_limit = region_floor + limit_kb * 1024;
         jit_exec_ready();
     }
     if (pic_on)
@@ -3661,6 +4160,12 @@ static void jit_init(void) {
     aot_only = pic_on && (!have_region || only_images);
     if (aot_only && !aot_nimages)
         return;
+    // PIC translations are shared and AOT ones cost nothing: no waiting.
+    const char *hot = getenv("ISH_JIT_HOT");
+    if (hot)
+        hot_after = (unsigned) atoi(hot) > 0xffff ? 0xffff : (unsigned) atoi(hot);
+    if (pic_on)
+        hot_after = 0;
     jit_on = true;
 }
 
@@ -3700,10 +4205,15 @@ static struct jit_scratch *get_scratch(void) {
     return scratch;
 }
 
-struct jit_units *jit_units_begin(void) {
+struct jit_units *jit_units_begin(addr_t ip) {
     pthread_once(&init_once, jit_init);
+    compile_cold = false;
     if (!jit_on)
         return NULL;
+    if (hot_after && !jit_compile_hot && !hot_seen_has(ip)) {
+        compile_cold = true;
+        return NULL;
+    }
     struct jit_scratch *s = get_scratch();
     if (!s)
         return NULL;
@@ -3739,11 +4249,24 @@ void jit_block_init(struct fiber_block *b) {
     b->native_entry = 0;
     b->jit_ctx = NULL;
     b->jit_idx = 0;
+    b->jit_holds = false;
+    b->jit_retry = false;
+    b->jit_wait = 0;
 }
 
 void jit_block(struct fiber_block *b, struct jit_units *U) {
+    if (compile_cold) {
+        b->jit_wait = (unsigned short) hot_after;
+        atomic_fetch_add_explicit(&st_cold, 1, memory_order_relaxed);
+        return;
+    }
     if (!U || U->n > JIT_MAX_UNITS)
         return;
+    if (hot_after) {
+        hot_seen_add(b->addr);
+        if (jit_compile_hot)
+            atomic_fetch_add_explicit(&st_hot, 1, memory_order_relaxed);
+    }
     uint64_t t0 = jit_ticks();
     if (cm_on)
         cm_block(b);
