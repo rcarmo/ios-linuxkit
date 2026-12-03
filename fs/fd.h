@@ -117,6 +117,10 @@ struct fd {
     DIR *dir;
     struct inode_data *inode;
     ino_t fake_inode;
+    // Slot + 1 of the bind mount this fd was opened through, 0 if none. Two
+    // mounts of one host folder resolve to the same host path, so only this
+    // tells getpath which guest path the process entered by.
+    int bind_mount;
     struct statbuf stat; // for adhoc fs
     struct fd_sockrestart sockrestart; // argh
 
