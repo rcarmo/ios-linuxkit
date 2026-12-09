@@ -44,6 +44,7 @@ help:
 	@echo "  make test-arm64-proc-mem-seek      Run /proc/<pid>/mem native seek-semantics regression"
 	@echo "  make test-arm64-proc-exit-race     Run full procfs/exit stress with verified worker shutdown"
 	@echo "  make test-arm64-load64-fault-pc    Run precise-PC load/retry regression gate"
+	@echo "  make test-arm64-ldapr              Run LDAPR decode and unallocated-neighbour gate"
 	@echo "  make test-arm64-upstream          Run imported correctness, lifetime and failure-injection gates"
 	@echo "  make test-arm64-internal-continue-fixtures"
 	@echo "                                      Run opt-in ARM64 internal-continue first-call-site fixtures"
@@ -251,6 +252,12 @@ test-arm64-load64-fault-pc: build-arm64-linux
 	ISH_BIN="$(CURDIR)/$(RELEASE_BUILD_DIR)/ish" \
 	ROOTFS="$(DEBIAN_ROOTFS_DIR)" \
 	./tests/arm64/loadstore/run-load64-fault-pc.sh
+
+.PHONY: test-arm64-ldapr
+test-arm64-ldapr: build-arm64-linux
+	ISH_BIN="$(CURDIR)/$(RELEASE_BUILD_DIR)/ish" \
+	ROOTFS="$(DEBIAN_ROOTFS_DIR)" \
+	./tests/arm64/loadstore/run-ldapr.sh
 
 .PHONY: test-arm64-proc-exit-race
 test-arm64-proc-exit-race: build-arm64-linux

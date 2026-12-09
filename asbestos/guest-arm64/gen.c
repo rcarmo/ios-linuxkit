@@ -2991,6 +2991,27 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
         uint32_t rt = insn & 0x1f;
         uint32_t op = (insn >> 12) & 0xf;
 
+        // LDAPR/LDAPRB/LDAPRH (FEAT_LRCPC): o3:opc=1100, A=1, R=0, Rs=11111.
+        // Other encodings with op 1100 are unallocated and stay undefined.
+        // RCpc acquire is weaker than LDAR's RCsc acquire, so LDAR's load
+        // followed by DMB satisfies it.
+        if (op == 0xc && A && !R && rs == 31) {
+            void (*load_gadget)(void) = NULL;
+            switch (size) {
+            case 0: load_gadget = gadget_load8; break;
+            case 1: load_gadget = gadget_load16; break;
+            case 2: load_gadget = gadget_load32; break;
+            case 3: load_gadget = gadget_load64; break;
+            }
+            gen(state, (unsigned long) gadget_calc_addr_imm);
+            gen(state, rn | (0ULL << 8));
+            gen(state, (unsigned long) load_gadget);
+            gen(state, (unsigned long) gadget_dmb);
+            gen(state, (unsigned long) gadget_store_reg);
+            gen(state, rt);
+            return 1;
+        }
+
         // Supported ops: 0-8 (LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN, SWP)
         if (op > 0x8) {
             gen_interrupt(state, INT_UNDEFINED);
