@@ -214,6 +214,10 @@ Diagnostics are disabled unless named below or enabled by a debug build.
 
 Do not enable statistics or trace output in exact-output test runs unless the harness explicitly expects it.
 
+## Guest CPU features
+
+`AT_HWCAP` reports FP and AdvSIMD (`0x3`). `ISH_HWCAP` in the host environment adds the AES, PMULL, SHA1, SHA2, CRC32 and LSE atomics bits it names (mask `0x1f8`) and drops other bits; `ISH_HWCAP=0x1fb` sets all six. Libraries such as OpenSSL then select their ARMv8 crypto paths. `make test-arm64-hwcap` checks the values.
+
 Native builds also expose read-only `/proc/ish/jit-layout` and `jit_layout_read`.
 They report actual compiled layouts without initialising the backend. `ready=0`
 has no usable ABI/prologue/pinning values; `ready=1` reports conventions selected

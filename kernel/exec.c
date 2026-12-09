@@ -149,6 +149,18 @@ static addr_t find_hole_for_elf(exec_elf_header *header, exec_prg_header *ph) {
     return pt_find_hole(current->mem, size) << PAGE_BITS;
 }
 
+// AT_HWCAP is FP|ASIMD. ISH_HWCAP in the host environment may add AES, PMULL,
+// SHA1, SHA2, CRC32 and ATOMICS (0x1f8), which the gadgets implement; other
+// bits are dropped.
+#define GUEST_HWCAP_BASE 0x003UL
+#define GUEST_HWCAP_OPTIONAL 0x1f8UL
+static unsigned long guest_hwcap(void) {
+    const char *env = getenv("ISH_HWCAP");
+    if (env == NULL)
+        return GUEST_HWCAP_BASE;
+    return GUEST_HWCAP_BASE | (strtoul(env, NULL, 0) & GUEST_HWCAP_OPTIONAL);
+}
+
 static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, struct exec_args envp) {
     int err = 0;
 
@@ -346,7 +358,7 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
         // The internal VDSO supplies sigreturn trampolines, but it is not a
         // complete aarch64 Linux VDSO for userspace dynamic loaders to parse.
         {AX_SYSINFO_EHDR, 0},
-        {AX_HWCAP, 0x003}, // FP|ASIMD only. Keep optional crypto/LSE features hidden until helper coverage is clean.
+        {AX_HWCAP, guest_hwcap()}, // FP|ASIMD; optional crypto/LSE bits only through ISH_HWCAP.
         {AX_PAGESZ, PAGE_SIZE},
         {AX_CLKTCK, 0x64},
         {AX_PHDR, load_addr + header.prghead_off},
