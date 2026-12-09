@@ -30,6 +30,9 @@
 #if defined(ISH_NATIVE_OFFLOAD_TEST_SPAWN) && !defined(__APPLE__)
 #include <spawn.h>
 #define HAS_POSIX_SPAWN 1
+#endif
+// The macOS 15.2 SDK declares only the _np form (macOS 10.15, glibc 2.29).
+#ifdef HAS_POSIX_SPAWN
 #define posix_spawn_file_actions_addchdir posix_spawn_file_actions_addchdir_np
 #endif
 
