@@ -234,6 +234,11 @@ test-arm64-poll-regular: build-arm64-linux
 	CC="$(CC)" ISH_BIN="$(abspath $(RELEASE_BUILD_DIR))/ish" \
 	ROOTFS="$(ROOTFS_DIR)" bash tests/arm64/fs/run-poll-regular.sh
 
+.PHONY: test-arm64-rw-current-position
+test-arm64-rw-current-position: build-arm64-linux
+	CC="$(CC)" ISH_BIN="$(abspath $(RELEASE_BUILD_DIR))/ish" \
+	ROOTFS="$(ROOTFS_DIR)" bash tests/arm64/fs/run-rw-current-position.sh
+
 .PHONY: test-arm64-lseek-width
 test-arm64-lseek-width: build-arm64-linux $(DEBIAN_ROOTFS_DIR)
 	CC="$(CC)" ISH_BIN="$(abspath $(RELEASE_BUILD_DIR))/ish" \
