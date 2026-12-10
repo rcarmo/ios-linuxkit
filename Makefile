@@ -252,6 +252,11 @@ test-arm64-load64-fault-pc: build-arm64-linux
 	ROOTFS="$(DEBIAN_ROOTFS_DIR)" \
 	./tests/arm64/loadstore/run-load64-fault-pc.sh
 
+.PHONY: test-arm64-session-leader-reaped
+test-arm64-session-leader-reaped: build-arm64-linux
+	CC="$(CC)" ISH_BIN="$(abspath $(RELEASE_BUILD_DIR))/ish" \
+	ROOTFS="$(ROOTFS_DIR)" bash tests/arm64/proc/run-session-leader-reaped.sh
+
 .PHONY: test-arm64-proc-exit-race
 test-arm64-proc-exit-race: build-arm64-linux
 	ISH_BIN="$(CURDIR)/$(RELEASE_BUILD_DIR)/ish" \
