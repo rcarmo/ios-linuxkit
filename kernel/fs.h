@@ -86,6 +86,11 @@ struct mount {
         struct fakefs_db fakefs;
     };
 };
+#define MOUNT_READONLY 1 // MS_READONLY_
+// Whether the mount refuses every write, whatever the guest's uid is.
+static inline bool mount_read_only(const struct mount *mount) {
+    return mount->flags & MOUNT_READONLY;
+}
 extern lock_t mounts_lock;
 
 // returns a reference, which must be released

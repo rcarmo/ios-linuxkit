@@ -324,7 +324,8 @@ static int unix_socket_get(const char *path_raw, struct fd *bind_fd, uint32_t *s
             lock(&fs->lock);
             mode &= ~fs->umask;
             unlock(&fs->lock);
-            err = mount->fs->mknod(mount, path, S_IFSOCK | mode, 0);
+            err = mount_read_only(mount) ? _EROFS :
+                mount->fs->mknod(mount, path, S_IFSOCK | mode, 0);
             if (err < 0)
                 goto out;
             err = mount->fs->stat(mount, path, &stat);

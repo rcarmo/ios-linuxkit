@@ -1071,7 +1071,7 @@ dword_t sys_flock(fd_t f, dword_t operation) {
         return _EBADF;
     // TODO: POSIX doesn't allow flock to fail in this way. The check is here
     // because a segfault is worse.
-    if (fd->mount->fs->flock == NULL)
+    if (fd->mount == NULL || fd->mount->fs->flock == NULL)
         return _EBADF;
     return fd->mount->fs->flock(fd, operation);
 }
@@ -1143,6 +1143,10 @@ dword_t sys_utime(addr_t path_addr, addr_t times_addr) {
 }
 
 static int generic_fsetattr(struct fd *fd, struct attr attr) {
+    if (fd->mount == NULL) // a pipe or socket has none
+        return _EINVAL;
+    if (mount_read_only(fd->mount))
+        return _EROFS;
     if (fd->mount->fs->fsetattr == NULL)
         return _EPERM;
     return fd->mount->fs->fsetattr(fd, attr);
@@ -1268,6 +1272,8 @@ dword_t sys_fallocate(fd_t f, dword_t UNUSED(mode), off_t_ offset, off_t_ len) {
     struct fd *fd = f_get(f);
     if (fd == NULL)
         return _EBADF;
+    if (fd->mount == NULL) // a pipe or socket
+        return _ESPIPE;
     struct statbuf statbuf;
     int err = fd->mount->fs->fstat(fd, &statbuf);
     if (err < 0)
