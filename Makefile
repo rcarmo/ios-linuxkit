@@ -43,6 +43,7 @@ help:
 	@echo "  make test-arm64-fcvt-vector        Run focused AdvSIMD FP widen/narrow conversions"
 	@echo "  make test-arm64-proc-mem-seek      Run /proc/<pid>/mem native seek-semantics regression"
 	@echo "  make test-arm64-proc-exit-race     Run full procfs/exit stress with verified worker shutdown"
+	@echo "  make test-arm64-hwcap              Run default and ISH_HWCAP AT_HWCAP values"
 	@echo "  make test-arm64-load64-fault-pc    Run precise-PC load/retry regression gate"
 	@echo "  make test-arm64-upstream          Run imported correctness, lifetime and failure-injection gates"
 	@echo "  make test-arm64-internal-continue-fixtures"
@@ -257,6 +258,12 @@ test-arm64-proc-exit-race: build-arm64-linux
 	ISH_BIN="$(CURDIR)/$(RELEASE_BUILD_DIR)/ish" \
 	ROOTFS="$(DEBIAN_ROOTFS_DIR)" \
 	./tests/arm64/proc/run-proc-exit-race.sh
+
+.PHONY: test-arm64-hwcap
+test-arm64-hwcap: build-arm64-linux
+	ISH_BIN="$(CURDIR)/$(RELEASE_BUILD_DIR)/ish" \
+	ROOTFS="$(DEBIAN_ROOTFS_DIR)" \
+	./tests/arm64/proc/run-hwcap.sh
 
 .PHONY: test-arm64-netlink
 test-arm64-netlink: build-arm64-linux
