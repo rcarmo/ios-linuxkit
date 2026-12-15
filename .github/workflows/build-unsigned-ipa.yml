@@ -1,0 +1,60 @@
+name: Build unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build unsigned iOS app
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build tools
+        run: brew install meson ninja
+
+      - name: Build app without code signing
+        run: |
+          xcodebuild \
+            -project iSH.xcodeproj \
+            -scheme iSH-ARM64 \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-linuxkit-derived-data" \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          app_path="$RUNNER_TEMP/ios-linuxkit-derived-data/Build/Products/Release-iphoneos/LinuxKit.app"
+          test -d "$app_path" || {
+            echo "Expected app not found: $app_path" >&2
+            exit 1
+          }
+
+          package_dir="$RUNNER_TEMP/unsigned-ipa"
+          mkdir -p "$package_dir/Payload"
+          ditto "$app_path" "$package_dir/Payload/LinuxKit.app"
+          (cd "$package_dir" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/LinuxKit-unsigned.ipa" Payload)
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinuxKit-unsigned-ipa
+          path: LinuxKit-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
